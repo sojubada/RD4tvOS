@@ -77,6 +77,14 @@ static uint64_t   s_pair_until_us;
 static uint64_t   s_last_rx_us;
 static bool       s_vsrc_stopped;
 
+// 암호화에 실패하는 기기에 쉬지 않고 재시도하면 8초에 80번이 된다(0.5.0 실기기).
+// 같은 주소가 연달아 실패하면 물러서는 간격을 2배씩 늘린다.
+#define BACKOFF_MIN_MS 2000
+#define BACKOFF_MAX_MS 60000
+static uint8_t   s_bad_addr[6];
+static uint32_t  s_bad_ms;
+static uint64_t  s_bad_until_us;
+
 static hc_status_t s_st;
 static ble_addr_t  s_mouse_peer;      // NVS 에 적힌 마우스 identity 주소
 static bool        s_have_mouse_peer;
@@ -174,6 +182,37 @@ static uint8_t bond_count(void)
 }
 
 // ---------------------------------------------------------------- 스캔
+
+static bool addr_blocked(const uint8_t *val)
+{
+    if (!s_bad_until_us) return false;
+    if ((uint64_t)esp_timer_get_time() > s_bad_until_us) {
+        s_bad_until_us = 0;
+        return false;
+    }
+    return memcmp(s_bad_addr, val, 6) == 0;
+}
+
+static void addr_fail(const uint8_t *val)
+{
+    if (memcmp(s_bad_addr, val, 6) == 0 && s_bad_ms) {
+        s_bad_ms = (s_bad_ms * 2 > BACKOFF_MAX_MS) ? BACKOFF_MAX_MS : s_bad_ms * 2;
+    } else {
+        memcpy(s_bad_addr, val, 6);
+        s_bad_ms = BACKOFF_MIN_MS;
+    }
+    s_bad_until_us = (uint64_t)esp_timer_get_time() + (uint64_t)s_bad_ms * 1000;
+    DL_W(DL_CAT_INPUT, "backoff %02x:%02x:%02x:%02x:%02x:%02x %" PRIu32 "ms",
+         val[5], val[4], val[3], val[2], val[1], val[0], s_bad_ms);
+}
+
+static void addr_ok(const uint8_t *val)
+{
+    if (memcmp(s_bad_addr, val, 6) == 0) {
+        s_bad_until_us = 0;
+        s_bad_ms = 0;
+    }
+}
 
 static void reset_session(void)
 {
@@ -448,7 +487,10 @@ static void step_dsc(void)
         step_ref();
         return;
     }
-    uint16_t start = (uint16_t)(s_chrs[s_idx].val_handle + 1);
+    // NimBLE 의 disc_all_dscs 는 start_handle 을 '특성 값 핸들' 로 받아 그 다음부터
+    // 훑는다. val+1 을 넘기면 첫 디스크립터를 통째로 건너뛴다 — 0.5.0 실기기에서
+    // CCCD(val+1)가 매번 누락되고 Report Reference(val+2)만 잡혔다.
+    uint16_t start = s_chrs[s_idx].val_handle;
     uint16_t end = s_svc_end;
     for (uint8_t j = 0; j < s_chr_n; j++) {
         if (s_chrs[j].def_handle > s_chrs[s_idx].val_handle &&
@@ -456,23 +498,16 @@ static void step_dsc(void)
             end = (uint16_t)(s_chrs[j].def_handle - 1);
         }
     }
-    if (start > end) {
-        DL_W(DL_CAT_INPUT, "dsc 빈 범위 idx=%u val=%u start=%u end=%u", s_idx,
-             s_chrs[s_idx].val_handle, start, end);
+    // start == end 는 디스크립터가 하나도 없다는 뜻이다(값 핸들 바로 뒤가 다음 특성).
+    if (end <= start) {
+        DL_T(DL_CAT_INPUT, "dsc 없음 idx=%u val=%u", s_idx, start);
         s_idx++;
         step_dsc();
         return;
     }
 
-    // NimBLE 은 start >= end 범위를 EINVAL(3) 로 거부한다. 디스크립터가 하나뿐인
-    // 특성이 여기 걸려 CCCD 를 못 찾았다(0.4.0 실기기, idx 7~12).
-    // 끝을 한 칸 넓혀 부르고, 진짜 끝을 넘는 핸들은 콜백에서 버린다.
-    // 바로 다음 핸들은 GATT 구조상 특성 선언(0x2803)이라 UUID 필터에도 걸리지 않는다.
     s_dsc_end = end;
-    uint16_t call_end = (end > start) ? end
-                                      : (uint16_t)((end < 0xFFFF) ? end + 1 : end);
-
-    int rc = ble_gattc_disc_all_dscs(s_conn, start, call_end, cb_disc_dsc,
+    int rc = ble_gattc_disc_all_dscs(s_conn, start, end, cb_disc_dsc,
                                      (void *)(uintptr_t)s_idx);
     if (rc != 0) {
         DL_E(DL_CAT_INPUT, "gatt", rc,
@@ -707,6 +742,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     case BLE_GAP_EVENT_DISC: {
         s_st.disc_seen++;
         bool bonded = false;
+        if (addr_blocked(ev->disc.addr.val)) return 0;
         if (!adv_is_candidate(&ev->disc, &bonded)) return 0;
         DL_I(DL_CAT_INPUT,
              "candidate addr=%02x:%02x:%02x:%02x:%02x:%02x type=%u rssi=%d bonded=%d",
@@ -720,6 +756,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (ev->connect.status != 0) {
             DL_E(DL_CAT_INPUT, "nimble", ev->connect.status, "mouse connect failed");
+            addr_fail(s_peer.val);
             reset_session();
             scan_start();
             return 0;
@@ -746,6 +783,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
             s_st.enc_fail++;
             DL_E(DL_CAT_INPUT, "nimble", ev->enc_change.status,
                  "encryption failed — 본딩 기록이 낡았을 수 있다");
+            addr_fail(s_peer.val);
             // 낡은 LTK 로는 영원히 실패한다. 그 피어의 본딩만 지우고 다시 받는다.
             // RPA 가 아니라 identity 주소로 지워야 한다.
             {
@@ -760,6 +798,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
             return 0;
         }
         s_st.encrypted = true;
+        addr_ok(s_peer.val);
         DL_I(DL_CAT_INPUT, "encrypted bonds=%u", bond_count());
         // 여기서 창을 닫지 않는다. 암호화만으로는 이 기기가 마우스인지 알 수 없다.
         // RUNNING(0x1812 + 리포트 구독)까지 가야 마우스로 확정하고 그때 기록한다.
