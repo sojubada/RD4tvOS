@@ -88,6 +88,7 @@ static void step_ref(void);
 static void step_proto(void);
 static void step_subscribe(void);
 static void read_map(void);
+static void dump_chrs(void);
 static int  cb_disc_chr(uint16_t conn, const struct ble_gatt_error *err,
                         const struct ble_gatt_chr *chr, void *arg);
 
@@ -170,17 +171,6 @@ static uint8_t bond_count(void)
     int n = 0;
     if (ble_store_util_bonded_peers(peers, &n, 8) != 0) return 0;
     return (uint8_t)n;
-}
-
-static bool is_bonded_peer(const ble_addr_t *a)
-{
-    ble_addr_t peers[8];
-    int n = 0;
-    if (ble_store_util_bonded_peers(peers, &n, 8) != 0) return false;
-    for (int i = 0; i < n; i++) {
-        if (memcmp(peers[i].val, a->val, 6) == 0) return true;
-    }
-    return false;
 }
 
 // ---------------------------------------------------------------- 스캔
