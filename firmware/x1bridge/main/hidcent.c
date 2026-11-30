@@ -66,6 +66,7 @@ static uint16_t   s_svc_start, s_svc_end;
 static hc_chr_t   s_chrs[HC_MAX_CHRS];
 static uint8_t    s_chr_n;
 static uint8_t    s_idx;              // 현재 순차 단계의 인덱스
+static uint16_t   s_dsc_end;          // 현재 디스크립터 탐색의 진짜 끝 핸들
 
 static uint8_t    s_map[HC_MAP_MAX];
 static uint16_t   s_map_len;
@@ -428,8 +429,13 @@ static int cb_disc_dsc(uint16_t conn, const struct ble_gatt_error *err,
     (void)conn; (void)chr_val_handle;
     unsigned ix = (unsigned)(uintptr_t)arg;
     hc_chr_t *c = (ix < s_chr_n) ? &s_chrs[ix] : NULL;
-    if (err->status == 0 && dsc && c && dsc->uuid.u.type == BLE_UUID_TYPE_16) {
-        uint16_t u = ble_uuid_u16(&dsc->uuid.u);
+    if (err->status == 0 && dsc && c) {
+        uint16_t u = (dsc->uuid.u.type == BLE_UUID_TYPE_16)
+                         ? ble_uuid_u16(&dsc->uuid.u)
+                         : 0;
+        DL_T(DL_CAT_INPUT, "dsc idx=%u handle=%u uuid=0x%04X", ix, dsc->handle,
+             u);
+        if (dsc->handle > s_dsc_end) return 0;   // 넓혀 부른 한 칸은 버린다
         if (u == UUID16_REPREF) { c->ref_handle = dsc->handle; c->has_ref = true; }
         else if (u == UUID16_CCCD) { c->cccd_handle = dsc->handle; }
         return 0;
@@ -461,14 +467,22 @@ static void step_dsc(void)
         }
     }
     if (start > end) {
-        DL_T(DL_CAT_INPUT, "dsc skip idx=%u start=%u end=%u (빈 범위)", s_idx,
-             start, end);
+        DL_W(DL_CAT_INPUT, "dsc 빈 범위 idx=%u val=%u start=%u end=%u", s_idx,
+             s_chrs[s_idx].val_handle, start, end);
         s_idx++;
         step_dsc();
         return;
     }
 
-    int rc = ble_gattc_disc_all_dscs(s_conn, start, end, cb_disc_dsc,
+    // NimBLE 은 start >= end 범위를 EINVAL(3) 로 거부한다. 디스크립터가 하나뿐인
+    // 특성이 여기 걸려 CCCD 를 못 찾았다(0.4.0 실기기, idx 7~12).
+    // 끝을 한 칸 넓혀 부르고, 진짜 끝을 넘는 핸들은 콜백에서 버린다.
+    // 바로 다음 핸들은 GATT 구조상 특성 선언(0x2803)이라 UUID 필터에도 걸리지 않는다.
+    s_dsc_end = end;
+    uint16_t call_end = (end > start) ? end
+                                      : (uint16_t)((end < 0xFFFF) ? end + 1 : end);
+
+    int rc = ble_gattc_disc_all_dscs(s_conn, start, call_end, cb_disc_dsc,
                                      (void *)(uintptr_t)s_idx);
     if (rc != 0) {
         DL_E(DL_CAT_INPUT, "gatt", rc,
@@ -600,6 +614,7 @@ static int cb_write_proto(uint16_t conn, const struct ble_gatt_error *err,
     }
     s_idx = 0;
     set_state(HC_SUBSCRIBE);
+    dump_chrs();
     step_subscribe();
     return 0;
 }
@@ -619,6 +634,7 @@ static void step_proto(void)
     // 0x2A4E 가 없는 기기도 있다. Report Protocol 이 기본값이라 그대로 진행한다.
     s_idx = 0;
     set_state(HC_SUBSCRIBE);
+    dump_chrs();
     step_subscribe();
 }
 
@@ -637,6 +653,23 @@ static int cb_write_cccd(uint16_t conn, const struct ble_gatt_error *err,
     return 0;
 }
 
+static void dump_chrs(void)
+{
+    for (uint8_t i = 0; i < s_chr_n; i++) {
+        const hc_chr_t *c = &s_chrs[i];
+        DL_I(DL_CAT_INPUT,
+             "chr[%u] uuid=0x%04X def=%u val=%u ref=%u cccd=%u id=%u type=%u",
+             i, c->uuid16, c->def_handle, c->val_handle, c->ref_handle,
+             c->cccd_handle, c->rep_id, c->rep_type);
+        if (c->uuid16 == UUID16_REPORT && c->has_ref &&
+            c->rep_type == HID_REPORT_TYPE_INPUT && c->cccd_handle == 0) {
+            DL_E(DL_CAT_INPUT, "hid", -5,
+                 "입력 리포트 id=%u 에 CCCD 가 없다 — 구독 불가 (val=%u)",
+                 c->rep_id, c->val_handle);
+        }
+    }
+}
+
 static void step_subscribe(void)
 {
     while (s_idx < s_chr_n) {
@@ -650,6 +683,10 @@ static void step_subscribe(void)
         set_state(HC_RUNNING);
         DL_I(DL_CAT_INPUT, "running subscribed=%u/%u map_reports=%u",
              s_st.subscribed, s_st.report_chrs, s_st.map_reports);
+        if (s_st.subscribed == 0) {
+            DL_E(DL_CAT_INPUT, "hid", -6,
+                 "구독 0건 — 리포트가 오지 않는다. 위 chr[] 덤프에서 cccd=0 을 보라");
+        }
         // 여기까지 왔으면 이 기기는 확실히 HOGP 마우스다. 그때만 기록한다.
         {
             struct ble_gap_conn_desc d;

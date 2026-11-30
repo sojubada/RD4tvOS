@@ -42,7 +42,7 @@
 #include "vsrc.h"
 #include "x1_profile.h"
 
-#define FW_VERSION  "x1bridge 0.4.0"
+#define FW_VERSION  "x1bridge 0.5.0"
 #define LED_GPIO    8        // ESP32-C3 SuperMini 내장 LED. 보드가 다르면 여기만 바꾼다.
 #define LED_ACTIVE_LOW 1
 
