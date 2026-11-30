@@ -11,18 +11,24 @@
 //   HOGP 리포트를 받아 이 경로로 중계한다 (hidcent.c + hidparse.c).
 //   레이아웃은 Report Map을 읽어서 알아낸다 — 고정 가정을 하지 않는다.
 //
-// 상태 LED (보드 내장, GPIO8 / active-low):
-//   0.5초  점멸 = 애플TV가 안 붙었다 (광고 중)
-//   0.25초 점멸 = 애플TV는 붙었는데 구독 안 됨 (앱이 notify를 켜지 않았다)
-//   0.1초  점멸 = 애플TV 준비됨, 그런데 마우스가 안 붙었다
-//   계속 켜짐   = 양쪽 다 준비됨 (중계 중)
-//   꺼짐        = 호스트 미동기 / 오류
+// 상태 LED (보드 내장, GPIO8 / active-low). 중계기는 TV 뒤나 공유기 옆에 상시 꽂혀
+// 있으므로 기본은 '조용한' 모드다 — 짧게 번쩍이고 오래 쉰다. 계속 깜빡이면 눈에 거슬린다.
+//
+//   quiet (기본)  평소 꺼져 있고, 상태는 번쩍임 횟수로 읽는다
+//       10초마다 1번  = 양쪽 연결, 중계 중 (살아 있음 표시)
+//        3초마다 1번  = 애플TV를 기다리는 중
+//        3초마다 2번  = 애플TV는 붙었고 마우스를 기다리는 중
+//        1초마다 길게 = 애플TV는 붙었는데 구독이 안 됐다 (이상 상태)
+//   off           완전 소등
+//   verbose       예전 방식(연속 점멸). 설치 중 가까이서 볼 때만 쓴다
+//
+// 모드는 콘솔 'l' 로 바꾸고 NVS에 남는다 — 재부팅해도 유지된다.
 //
 // USB 시리얼 단일문자 명령 (재빌드 없이 조절 — 릴리즈 최소화):
 //   h 도움말   s 상태·통계   d 로그 덤프   c 로그 비우기
 //   p 패턴 전환(off/circle/hsweep/step)
 //   m 마우스 페어링 창 열기 (120초)   u 본딩 전체 삭제
-//   b 버튼·휠 중계 토글
+//   b 버튼·휠 중계 토글   l LED 모드 전환(quiet/off/verbose)
 //   + / -  전체 로그 레벨 올리기 / 내리기
 //   g 'ble.gatt'만 TRACE 토글   i 'input'만 TRACE 토글 (리포트 한 줄씩)
 #include <fcntl.h>
@@ -34,6 +40,7 @@
 #include "driver/gpio.h"
 #include "hidcent.h"
 #include "esp_log.h"
+#include "nvs.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -42,7 +49,7 @@
 #include "vsrc.h"
 #include "x1_profile.h"
 
-#define FW_VERSION  "x1bridge 0.6.0"
+#define FW_VERSION  "x1bridge 0.7.0"
 #define LED_GPIO    8        // ESP32-C3 SuperMini 내장 LED. 보드가 다르면 여기만 바꾼다.
 #define LED_ACTIVE_LOW 1
 
@@ -68,6 +75,50 @@ static void led_init(void)
     led_set(false);
 }
 
+typedef enum { LED_QUIET = 0, LED_OFF, LED_VERBOSE, LED_MODE_COUNT } led_mode_t;
+static led_mode_t s_led_mode = LED_QUIET;
+
+static const char *led_mode_name(led_mode_t m)
+{
+    switch (m) {
+    case LED_QUIET:   return "quiet";
+    case LED_OFF:     return "off";
+    case LED_VERBOSE: return "verbose";
+    default:          return "?";
+    }
+}
+
+static void led_mode_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("x1bridge", NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t v = 0;
+    if (nvs_get_u8(h, "ledmode", &v) == ESP_OK && v < LED_MODE_COUNT) {
+        s_led_mode = (led_mode_t)v;
+    }
+    nvs_close(h);
+}
+
+static void led_mode_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("x1bridge", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_u8(h, "ledmode", (uint8_t)s_led_mode);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+// 50ms 틱 기준. 짧게 켜고 길게 쉬는 패턴을 만든다.
+// slot: 주기(틱), flashes: 주기 안에서 번쩍일 횟수. 번쩍임은 1틱(50ms)씩, 4틱 간격.
+static bool pulse(uint32_t phase, uint32_t slot, uint32_t flashes)
+{
+    uint32_t t = phase % slot;
+    for (uint32_t i = 0; i < flashes; i++) {
+        if (t == i * 4) return true;
+    }
+    return false;
+}
+
 static void led_update(void)
 {
     static uint32_t phase;
@@ -75,19 +126,30 @@ static void led_update(void)
     x1_get_status(&st);
     phase++;
 
+    if (s_led_mode == LED_OFF) { led_set(false); return; }
+
     hc_status_t hc;
     hidcent_get_status(&hc);
     bool tv_ready = st.connected && st.xy_subscribed;
     bool mouse_ready = (hc.state == HC_RUNNING);
 
+    if (s_led_mode == LED_VERBOSE) {
+        if (tv_ready && mouse_ready)      led_set(true);
+        else if (tv_ready)                led_set((phase / 2) % 2 == 0);
+        else if (st.connected)            led_set((phase / 5) % 2 == 0);
+        else                              led_set((phase / 10) % 2 == 0);
+        return;
+    }
+
+    // quiet: 평소 꺼져 있다
     if (tv_ready && mouse_ready) {
-        led_set(true);
+        led_set(pulse(phase, 200, 1));          // 10초마다 한 번, 50ms
     } else if (tv_ready) {
-        led_set((phase / 2) % 2 == 0);    // 100ms — 마우스를 기다린다
+        led_set(pulse(phase, 60, 2));           // 3초마다 두 번 — 마우스 대기
     } else if (st.connected) {
-        led_set((phase / 5) % 2 == 0);    // 250ms — 구독을 기다린다
+        led_set((phase / 10) % 2 == 0);         // 구독 안 됨은 이상 상태라 계속 알린다
     } else {
-        led_set((phase / 10) % 2 == 0);   // 500ms — 애플TV를 기다린다
+        led_set(pulse(phase, 60, 1));           // 3초마다 한 번 — 애플TV 대기
     }
 }
 
@@ -102,6 +164,7 @@ static void print_help(void)
            "m  마우스 페어링 창 열기 (120초)\n"
            "u  저장된 본딩 전체 삭제\n"
            "b  버튼·휠 중계 토글\n"
+           "l  LED 모드 전환 (quiet / off / verbose)\n"
            "+  로그 레벨 올리기   -  내리기\n"
            "g  ble.gatt 만 TRACE 토글\n"
            "i  input 만 TRACE 토글 (리포트 한 줄씩)\n"
@@ -156,8 +219,8 @@ static void print_status(void)
     printf("relay         : rx=%" PRIu32 " unmapped=%" PRIu32 " fwd_xy=%" PRIu32
            " fwd_btn=%" PRIu32 " clamp=%" PRIu32 "\n",
            hc.rx_reports, hc.rx_unmapped, hc.fwd_xy, hc.fwd_btn, hc.clamped);
-    printf("last rx       : %" PRIu32 " ms ago   buttons=%d\n",
-           hc.last_rx_ms_ago, (int)hidcent_buttons());
+    printf("last rx       : %" PRIu32 " ms ago   buttons=%d  led=%s\n",
+           hc.last_rx_ms_ago, (int)hidcent_buttons(), led_mode_name(s_led_mode));
     printf("log written   : %" PRIu32 " (dropped=%" PRIu32 ")\n", dl_written(),
            dl_dropped());
     printf("log levels    : ");
@@ -220,6 +283,12 @@ static void handle_cmd(int ch)
         hidcent_forget_bonds();
         printf("본딩 삭제. 페어링 창을 열었습니다\n");
         break;
+    case 'l':
+        s_led_mode = (led_mode_t)((s_led_mode + 1) % LED_MODE_COUNT);
+        led_mode_save();
+        printf("LED mode = %s\n", led_mode_name(s_led_mode));
+        DL_I(DL_CAT_CFG, "led.mode -> %s", led_mode_name(s_led_mode));
+        break;
     case 'b':
         hidcent_set_buttons(!hidcent_buttons());
         printf("button/wheel relay = %d\n", (int)hidcent_buttons());
@@ -262,6 +331,8 @@ void app_main(void)
     }
 
     led_init();
+    led_mode_load();
+    DL_I(DL_CAT_CFG, "led.mode = %s", led_mode_name(s_led_mode));
     x1_init();        // 호스트 설정 + GATT 등록 (태스크는 아직 안 뜬다)
     hidcent_init();   // 본딩 저장소 + 동기 훅 — 호스트가 뜨기 전에 꽂는다
     x1_start();       // 여기서 호스트 태스크가 뜬다
