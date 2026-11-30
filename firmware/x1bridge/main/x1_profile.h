@@ -48,7 +48,16 @@ typedef struct {
     uint32_t conn_count;
 } x1_status_t;
 
+// 초기화 순서가 중요하다:
+//   x1_init()  → NimBLE 호스트 설정 + GATT 등록 (호스트 태스크는 아직 안 뜬다)
+//   hidcent_init() → 본딩 저장소 등록 + 동기 훅 설치
+//   x1_start() → 호스트 태스크 기동
+// 저장소 콜백과 훅을 호스트가 뜨기 전에 꽂아야 첫 연결에서 누락이 없다.
 void x1_init(void);
+void x1_start(void);
+
+// 호스트 동기(주소 확정) 시점에 불린다. central 쪽이 스캔을 시작하는 지점이다.
+void x1_set_sync_hook(void (*hook)(uint8_t own_addr_type));
 void x1_get_status(x1_status_t *out);
 bool x1_ready_for_xy(void);   // 연결 + XY 구독 완료
 

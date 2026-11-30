@@ -9,6 +9,7 @@
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
+#include "host/ble_sm.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
@@ -32,6 +33,7 @@ static uint16_t s_h_btn;
 
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint8_t  s_own_addr_type;
+static void (*s_sync_hook)(uint8_t);
 static uint8_t  s_proto_mode = 0x01;   // 1 = Report Protocol (기본값)
 static uint8_t  s_last_xy[3];
 static uint8_t  s_last_btn[3];
@@ -333,6 +335,8 @@ static void on_sync(void)
     DL_I(DL_CAT_SYS, "host synced addr_type=%u addr=%02x:%02x:%02x:%02x:%02x:%02x",
          s_own_addr_type, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
     adv_start();
+    // 광고를 먼저 띄우고 나서 central 을 깨운다. 애플TV 쪽 가용성이 마우스보다 우선이다.
+    if (s_sync_hook) s_sync_hook(s_own_addr_type);
 }
 
 static void on_reset(int reason)
@@ -360,11 +364,22 @@ void x1_init(void)
 
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
-    // 본딩·암호화를 요구하지 않는다. tvOS 설정에서 페어링하지 않고 앱이 바로 붙게 하려면
-    // X1 특성이 평문으로 열려 있어야 한다.
-    ble_hs_cfg.sm_bonding = 0;
-    ble_hs_cfg.sm_mitm = 0;
-    ble_hs_cfg.sm_sc = 0;
+
+    // --- 보안 설정: 두 역할이 한 호스트를 공유한다 ---
+    // 애플TV 쪽(peripheral): X1 특성에 암호화 플래그를 걸지 않았으므로 평문으로 열려 있고,
+    //   tvOS 설정에서 페어링하지 않고 앱이 바로 붙는다. 2026-11-30 실기기에서 확인했다.
+    // 마우스 쪽(central): HOGP 는 암호화 없이 리포트 알림을 주지 않으므로 본딩이 필수다.
+    // ble_hs_cfg 는 호스트 전역이라 둘을 따로 둘 수 없다. 그래서 본딩을 "할 수 있게"만
+    // 열어 둔다 — 우리가 요구하지 않으니 tvOS 는 여전히 페어링 없이 붙고, 마우스에는
+    // 우리가 ble_gap_security_initiate() 로 먼저 요구한다.
+    ble_hs_cfg.sm_bonding = 1;
+    ble_hs_cfg.sm_mitm = 0;                               // Just Works (입출력 없음)
+    ble_hs_cfg.sm_sc = 1;                                 // LE Secure Connections
+    ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
+    // ID 키(IRK)를 주고받는다. 없으면 마우스의 RPA 를 해석하지 못해
+    // "처음엔 되는데 전원 끄면 다시 안 붙는" 증상이 난다.
+    ble_hs_cfg.sm_our_key_dist   = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+    ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
     ble_svc_gap_init();
     ble_svc_gatt_init();
@@ -385,8 +400,17 @@ void x1_init(void)
         return;
     }
 
-    nimble_port_freertos_init(host_task);
     DL_I(DL_CAT_SYS, "x1 profile registered (proto/xy/btn + report-ref dsc)");
+}
+
+void x1_set_sync_hook(void (*hook)(uint8_t))
+{
+    s_sync_hook = hook;
+}
+
+void x1_start(void)
+{
+    nimble_port_freertos_init(host_task);
 }
 
 void x1_get_status(x1_status_t *out)

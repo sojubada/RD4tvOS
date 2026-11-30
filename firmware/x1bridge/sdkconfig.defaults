@@ -8,17 +8,19 @@ CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
 CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
-# 아래 두 줄은 2단계(실제 마우스 중계)에서 쓰는 central 역할이다. 지금 켜 두어
-# 그때 설정 변경 없이 코드만 추가하면 되게 한다.
+# central 역할 — 2단계에서 실제 마우스(HOGP)를 물는 데 쓴다.
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
 
-# 2단계에서 마우스와 본딩한 LTK·IRK를 NVS에 남기기 위한 설정. 지금은 쓰지 않는다.
-# (우리가 애플TV에 노출하는 X1 특성은 평문이다 — 설정에서 페어링하지 않고 앱이 바로 붙게 한다.)
+# 마우스와 본딩한 LTK·IRK를 NVS에 남긴다. 없으면 전원을 끌 때마다 다시 페어링해야 한다.
+# IRK가 있어야 마우스의 RPA(무작위 주소)를 해석해 재접속할 수 있다.
+# 애플TV에 노출하는 X1 특성은 그대로 평문이다 — 특성에 암호화 플래그를 걸지 않았으므로
+# tvOS는 페어링 없이 붙는다(2026-11-30 실기기 확인). 자세한 근거는 x1_profile.c의 보안 주석.
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 CONFIG_BT_NIMBLE_SM_LEGACY=y
 CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_MAX_BONDS=3
 
 # --- 콘솔: 내장 USB (USB Serial/JTAG) ---
 # 보드의 USB-C 하나로 플래싱과 로그를 모두 처리한다. 맥에 툴체인을 깔지 않는다.

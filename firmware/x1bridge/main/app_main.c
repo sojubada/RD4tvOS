@@ -5,20 +5,26 @@
 //   그러면 BLE 광고·연결·GATT·0x2908 디스크립터·12비트 좌표 패킹·tvOS 수신이 전부 통과다.
 //   움직이지 않으면 어디서 막혔는지 DiagLog가 지목한다.
 //
-// 2단계(별도 커밋): 실제 Microsoft Surface/Modern Mobile Mouse(1679/1679C)를 central로
-//   붙여 HOGP 리포트를 받아 이 경로로 중계한다. 그때 본딩·IRK·Report Map 파싱이 추가된다.
+// 1단계는 2026-11-30 실기기에서 통과했다 (Moonlight TV에서 커서가 원을 그렸다).
+//
+// 2단계: 실제 Microsoft Surface/Modern Mobile Mouse(1679/1679C)를 central로 붙여
+//   HOGP 리포트를 받아 이 경로로 중계한다 (hidcent.c + hidparse.c).
+//   레이아웃은 Report Map을 읽어서 알아낸다 — 고정 가정을 하지 않는다.
 //
 // 상태 LED (보드 내장, GPIO8 / active-low):
-//   0.5초 점멸  = 광고 중 (아무도 안 붙었다)
-//   0.1초 점멸  = 연결됐지만 구독 안 됨 (앱이 notify를 켜지 않았다)
-//   계속 켜짐   = 연결 + 구독 완료 (리포트를 보내는 중)
+//   0.5초  점멸 = 애플TV가 안 붙었다 (광고 중)
+//   0.25초 점멸 = 애플TV는 붙었는데 구독 안 됨 (앱이 notify를 켜지 않았다)
+//   0.1초  점멸 = 애플TV 준비됨, 그런데 마우스가 안 붙었다
+//   계속 켜짐   = 양쪽 다 준비됨 (중계 중)
 //   꺼짐        = 호스트 미동기 / 오류
 //
 // USB 시리얼 단일문자 명령 (재빌드 없이 조절 — 릴리즈 최소화):
 //   h 도움말   s 상태·통계   d 로그 덤프   c 로그 비우기
 //   p 패턴 전환(off/circle/hsweep/step)
+//   m 마우스 페어링 창 열기 (120초)   u 본딩 전체 삭제
+//   b 버튼·휠 중계 토글
 //   + / -  전체 로그 레벨 올리기 / 내리기
-//   g 'ble.gatt'만 TRACE 토글 (리포트 한 줄 한 줄 확인용)
+//   g 'ble.gatt'만 TRACE 토글   i 'input'만 TRACE 토글 (리포트 한 줄씩)
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -26,6 +32,7 @@
 
 #include "diaglog.h"
 #include "driver/gpio.h"
+#include "hidcent.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -34,7 +41,7 @@
 #include "vsrc.h"
 #include "x1_profile.h"
 
-#define FW_VERSION  "x1bridge 0.1.0"
+#define FW_VERSION  "x1bridge 0.2.0"
 #define LED_GPIO    8        // ESP32-C3 SuperMini 내장 LED. 보드가 다르면 여기만 바꾼다.
 #define LED_ACTIVE_LOW 1
 
@@ -67,12 +74,19 @@ static void led_update(void)
     x1_get_status(&st);
     phase++;
 
-    if (st.connected && st.xy_subscribed) {
+    hc_status_t hc;
+    hidcent_get_status(&hc);
+    bool tv_ready = st.connected && st.xy_subscribed;
+    bool mouse_ready = (hc.state == HC_RUNNING);
+
+    if (tv_ready && mouse_ready) {
         led_set(true);
+    } else if (tv_ready) {
+        led_set((phase / 2) % 2 == 0);    // 100ms — 마우스를 기다린다
     } else if (st.connected) {
-        led_set((phase / 2) % 2 == 0);    // 100ms 주기
+        led_set((phase / 5) % 2 == 0);    // 250ms — 구독을 기다린다
     } else {
-        led_set((phase / 10) % 2 == 0);   // 500ms 주기
+        led_set((phase / 10) % 2 == 0);   // 500ms — 애플TV를 기다린다
     }
 }
 
@@ -84,8 +98,12 @@ static void print_help(void)
            "d  DiagLog 링버퍼 덤프\n"
            "c  링버퍼 비우기\n"
            "p  가상 패턴 전환 (off/circle/hsweep/step)\n"
+           "m  마우스 페어링 창 열기 (120초)\n"
+           "u  저장된 본딩 전체 삭제\n"
+           "b  버튼·휠 중계 토글\n"
            "+  로그 레벨 올리기   -  내리기\n"
            "g  ble.gatt 만 TRACE 토글\n"
+           "i  input 만 TRACE 토글 (리포트 한 줄씩)\n"
            "R  재부팅\n\n");
 }
 
@@ -118,6 +136,27 @@ static void print_status(void)
     printf("vsrc          : mode=%s tick=%" PRIu32 " sent=%" PRIu32
            " skipped=%" PRIu32 "\n",
            vsrc_mode_name(vsrc_get_mode()), ticks, sent, skipped);
+    hc_status_t hc;
+    hidcent_get_status(&hc);
+    printf("-- mouse (central) --\n");
+    printf("state         : %s  scanning=%d pair_window=%d bonded=%d\n",
+           hidcent_state_name(hc.state), (int)hc.scanning, (int)hc.pair_window,
+           (int)hc.bonded);
+    printf("peer          : %02x:%02x:%02x:%02x:%02x:%02x type=%u enc=%d\n",
+           hc.peer_addr[5], hc.peer_addr[4], hc.peer_addr[3], hc.peer_addr[2],
+           hc.peer_addr[1], hc.peer_addr[0], hc.peer_addr_type,
+           (int)hc.encrypted);
+    printf("conn          : count=%" PRIu32 " itvl=%u mtu=%u adv_seen=%" PRIu32
+           " enc_fail=%" PRIu32 "\n",
+           hc.conn_count, hc.conn_itvl_125us, hc.mtu, hc.disc_seen, hc.enc_fail);
+    printf("report map    : len=%u reports=%u skipped=%u  chrs=%u sub=%u\n",
+           hc.map_len, hc.map_reports, hc.map_skipped, hc.report_chrs,
+           hc.subscribed);
+    printf("relay         : rx=%" PRIu32 " unmapped=%" PRIu32 " fwd_xy=%" PRIu32
+           " fwd_btn=%" PRIu32 " clamp=%" PRIu32 "\n",
+           hc.rx_reports, hc.rx_unmapped, hc.fwd_xy, hc.fwd_btn, hc.clamped);
+    printf("last rx       : %" PRIu32 " ms ago   buttons=%d\n",
+           hc.last_rx_ms_ago, (int)hidcent_buttons());
     printf("log written   : %" PRIu32 " (dropped=%" PRIu32 ")\n", dl_written(),
            dl_dropped());
     printf("log levels    : ");
@@ -132,6 +171,7 @@ static void handle_cmd(int ch)
 {
     static dl_level_t all_level = DL_LVL_INFO;
     static bool gatt_trace = false;
+    static bool input_trace = false;
 
     switch (ch) {
     case 'h': case '?':
@@ -155,12 +195,14 @@ static void handle_cmd(int ch)
         if (all_level < DL_LVL_TRACE) all_level++;
         dl_set_level_all(all_level);
         gatt_trace = (all_level == DL_LVL_TRACE);
+        input_trace = gatt_trace;
         DL_I(DL_CAT_CFG, "log.level all -> %s", dl_level_name(all_level));
         break;
     case '-':
         if (all_level > DL_LVL_ERROR) all_level--;
         dl_set_level_all(all_level);
         gatt_trace = false;
+        input_trace = false;
         DL_I(DL_CAT_CFG, "log.level all -> %s", dl_level_name(all_level));
         break;
     case 'g':
@@ -168,6 +210,24 @@ static void handle_cmd(int ch)
         dl_set_level(DL_CAT_BLE_GATT, gatt_trace ? DL_LVL_TRACE : all_level);
         DL_I(DL_CAT_CFG, "log.level ble.gatt -> %s",
              dl_level_name(dl_get_level(DL_CAT_BLE_GATT)));
+        break;
+    case 'm':
+        hidcent_open_pair_window(120000);
+        printf("pair window open 120s — 마우스 바닥 버튼을 5초 길게 누르십시오\n");
+        break;
+    case 'u':
+        hidcent_forget_bonds();
+        printf("본딩 삭제. 페어링 창을 열었습니다\n");
+        break;
+    case 'b':
+        hidcent_set_buttons(!hidcent_buttons());
+        printf("button/wheel relay = %d\n", (int)hidcent_buttons());
+        break;
+    case 'i':
+        input_trace = !input_trace;
+        dl_set_level(DL_CAT_INPUT, input_trace ? DL_LVL_TRACE : all_level);
+        DL_I(DL_CAT_CFG, "log.level input -> %s",
+             dl_level_name(dl_get_level(DL_CAT_INPUT)));
         break;
     case 'R':
         DL_W(DL_CAT_SYS, "reboot requested from console");
@@ -196,7 +256,9 @@ void app_main(void)
     }
 
     led_init();
-    x1_init();
+    x1_init();        // 호스트 설정 + GATT 등록 (태스크는 아직 안 뜬다)
+    hidcent_init();   // 본딩 저장소 + 동기 훅 — 호스트가 뜨기 전에 꽂는다
+    x1_start();       // 여기서 호스트 태스크가 뜬다
     vsrc_start();
     print_help();
 
@@ -214,16 +276,21 @@ void app_main(void)
         }
 
         led_update();
+        hidcent_tick();
 
         // 30초 하트비트. 강제종료·행업의 마지막 지점을 남긴다.
         if (++beat % 600 == 0) {
             x1_status_t st;
             x1_get_status(&st);
+            hc_status_t hc;
+            hidcent_get_status(&hc);
             DL_I(DL_CAT_SYS,
-                 "heartbeat up=%" PRIu32 "s heap=%" PRIu32 " conn=%d sub=%d",
+                 "heartbeat up=%" PRIu32 "s heap=%" PRIu32
+                 " tv=%d/%d mouse=%s rx=%" PRIu32 " fwd=%" PRIu32,
                  (uint32_t)(esp_timer_get_time() / 1000000),
                  (uint32_t)esp_get_free_heap_size(), (int)st.connected,
-                 (int)st.xy_subscribed);
+                 (int)st.xy_subscribed, hidcent_state_name(hc.state),
+                 hc.rx_reports, hc.fwd_xy);
         }
 
         vTaskDelay(pdMS_TO_TICKS(50));
