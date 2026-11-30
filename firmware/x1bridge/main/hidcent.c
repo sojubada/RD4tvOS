@@ -8,6 +8,8 @@
 #include "diaglog.h"
 #include "esp_timer.h"
 #include "hidparse.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "host/ble_hs.h"
@@ -29,9 +31,17 @@
 #define HID_REPORT_TYPE_INPUT 1
 #define HID_PROTO_REPORT      0x01
 
-#define HC_MAX_CHRS 10
-#define HC_MAP_MAX  320
+// 1679 는 리포트 특성이 9개였다(다기능 장치). 상한 10 에 걸려 그 뒤의 0x2A4B 가
+// 조용히 버려졌다 — 넘치면 반드시 로그를 남긴다.
+#define HC_MAX_CHRS 24
+#define HC_MAP_MAX  512
 #define PAIR_WINDOW_DEFAULT_MS 120000
+
+// 본딩 저장소는 애플TV 쪽 연결과 공용이다. "본딩이 있으면 그게 마우스"라고 볼 수 없다
+// (0.3.0 실기기에서 bonds=1 이 애플TV 것이어서 페어링 창이 닫혀 마우스가 못 붙었다).
+// 그래서 "우리가 central 로 붙어 RUNNING 까지 간 기기"의 identity 주소를 따로 적어 둔다.
+#define NVS_NS       "x1bridge"
+#define NVS_KEY_PEER "mousepeer"
 
 typedef struct {
     uint16_t def_handle;
@@ -67,6 +77,8 @@ static uint64_t   s_last_rx_us;
 static bool       s_vsrc_stopped;
 
 static hc_status_t s_st;
+static ble_addr_t  s_mouse_peer;      // NVS 에 적힌 마우스 identity 주소
+static bool        s_have_mouse_peer;
 
 static int  gap_event(struct ble_gap_event *ev, void *arg);
 static void scan_start(void);
@@ -80,6 +92,57 @@ static int  cb_disc_chr(uint16_t conn, const struct ble_gatt_error *err,
 
 // NimBLE 의 NVS 본딩 저장소. ESP-IDF 예제와 같은 방식으로 외부 선언한다.
 void ble_store_config_init(void);
+
+static bool mouse_peer_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    uint8_t buf[7];
+    size_t len = sizeof(buf);
+    esp_err_t e = nvs_get_blob(h, NVS_KEY_PEER, buf, &len);
+    nvs_close(h);
+    if (e != ESP_OK || len != sizeof(buf)) return false;
+    s_mouse_peer.type = buf[0];
+    memcpy(s_mouse_peer.val, buf + 1, 6);
+    s_have_mouse_peer = true;
+    return true;
+}
+
+static void mouse_peer_save(const ble_addr_t *a)
+{
+    if (s_have_mouse_peer && memcmp(s_mouse_peer.val, a->val, 6) == 0) return;
+    uint8_t buf[7];
+    buf[0] = a->type;
+    memcpy(buf + 1, a->val, 6);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        DL_E(DL_CAT_INPUT, "nvs", -1, "mouse peer 저장 실패 (open)");
+        return;
+    }
+    esp_err_t e = nvs_set_blob(h, NVS_KEY_PEER, buf, sizeof(buf));
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+    if (e != ESP_OK) {
+        DL_E(DL_CAT_INPUT, "nvs", (int)e, "mouse peer 저장 실패 (write)");
+        return;
+    }
+    s_mouse_peer = *a;
+    s_have_mouse_peer = true;
+    DL_I(DL_CAT_INPUT, "mouse peer 기록 %02x:%02x:%02x:%02x:%02x:%02x type=%u",
+         a->val[5], a->val[4], a->val[3], a->val[2], a->val[1], a->val[0], a->type);
+}
+
+static void mouse_peer_clear(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, NVS_KEY_PEER);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    s_have_mouse_peer = false;
+    memset(&s_mouse_peer, 0, sizeof(s_mouse_peer));
+}
 
 static const char *k_state_names[HC_STATE_COUNT] = {
     "idle", "scan", "connecting", "encrypting", "disc.svc", "disc.chr",
@@ -178,10 +241,11 @@ static bool adv_is_candidate(const struct ble_gap_disc_desc *d, bool *bonded_out
     for (int i = 0; i < f.num_uuids16; i++) {
         if (ble_uuid_u16(&f.uuids16[i].u) == UUID16_HID) { has_hid = true; break; }
     }
-    // 재접속 대상은 UUID 가 광고에 없어도 받아들인다(일부 기기는 재광고 때 축약한다).
-    bool bonded = is_bonded_peer(&d->addr);
-    *bonded_out = bonded;
-    if (!has_hid && !bonded) return false;
+    // 기록된 마우스는 UUID 가 광고에 없어도 받아들인다(재광고 때 축약하는 기기가 있다).
+    bool known = s_have_mouse_peer &&
+                 memcmp(s_mouse_peer.val, d->addr.val, 6) == 0;
+    *bonded_out = known;
+    if (!has_hid && !known) return false;
 
     if (HC_NAME_FILTER[0] != '\0' && f.name_len > 0) {
         char nm[32] = { 0 };
@@ -189,7 +253,7 @@ static bool adv_is_candidate(const struct ble_gap_disc_desc *d, bool *bonded_out
         memcpy(nm, f.name, n);
         if (!strstr(nm, HC_NAME_FILTER)) return false;
     }
-    return bonded || s_st.pair_window;
+    return known || s_st.pair_window;
 }
 
 static void try_connect(const ble_addr_t *addr)
@@ -284,8 +348,13 @@ static int cb_disc_svc(uint16_t conn, const struct ble_gatt_error *err,
 {
     (void)conn; (void)arg;
     if (err->status == 0 && svc) {
-        s_svc_start = svc->start_handle;
-        s_svc_end   = svc->end_handle;
+        if (s_svc_start == 0) {
+            s_svc_start = svc->start_handle;
+            s_svc_end   = svc->end_handle;
+        } else {
+            DL_W(DL_CAT_INPUT, "0x1812 서비스가 둘 이상 — 첫 번째(%u..%u)를 쓴다",
+                 s_svc_start, s_svc_end);
+        }
         return 0;
     }
     if (err->status != BLE_HS_EDONE) {
@@ -314,9 +383,15 @@ static int cb_disc_chr(uint16_t conn, const struct ble_gatt_error *err,
 {
     (void)conn; (void)arg;
     if (err->status == 0 && chr) {
-        if (s_chr_n < HC_MAX_CHRS && chr->uuid.u.type == BLE_UUID_TYPE_16) {
+        if (chr->uuid.u.type == BLE_UUID_TYPE_16) {
             uint16_t u = ble_uuid_u16(&chr->uuid.u);
             if (u == UUID16_REPORT || u == UUID16_REPMAP || u == UUID16_PROTOMODE) {
+                if (s_chr_n >= HC_MAX_CHRS) {
+                    DL_E(DL_CAT_INPUT, "hid", -4,
+                         "특성 상한 %u 초과 — uuid=0x%04X 를 버렸다 (상한을 올려야 한다)",
+                         (unsigned)HC_MAX_CHRS, u);
+                    return 0;
+                }
                 hc_chr_t *c = &s_chrs[s_chr_n++];
                 memset(c, 0, sizeof(*c));
                 c->def_handle = chr->def_handle;
@@ -332,7 +407,14 @@ static int cb_disc_chr(uint16_t conn, const struct ble_gatt_error *err,
         ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
         return 0;
     }
-    DL_I(DL_CAT_INPUT, "chrs found=%u report=%u", s_chr_n, s_st.report_chrs);
+    bool has_map = false, has_proto = false;
+    for (uint8_t i = 0; i < s_chr_n; i++) {
+        if (s_chrs[i].uuid16 == UUID16_REPMAP) has_map = true;
+        if (s_chrs[i].uuid16 == UUID16_PROTOMODE) has_proto = true;
+    }
+    DL_I(DL_CAT_INPUT, "chrs found=%u report=%u map=%d proto=%d (cap=%u)",
+         s_chr_n, s_st.report_chrs, (int)has_map, (int)has_proto,
+         (unsigned)HC_MAX_CHRS);
     s_idx = 0;
     set_state(HC_DISC_DSC);
     step_dsc();
@@ -378,12 +460,20 @@ static void step_dsc(void)
             end = (uint16_t)(s_chrs[j].def_handle - 1);
         }
     }
-    if (start > end) { s_idx++; step_dsc(); return; }
+    if (start > end) {
+        DL_T(DL_CAT_INPUT, "dsc skip idx=%u start=%u end=%u (빈 범위)", s_idx,
+             start, end);
+        s_idx++;
+        step_dsc();
+        return;
+    }
 
     int rc = ble_gattc_disc_all_dscs(s_conn, start, end, cb_disc_dsc,
                                      (void *)(uintptr_t)s_idx);
     if (rc != 0) {
-        DL_E(DL_CAT_INPUT, "gatt", rc, "disc_all_dscs failed");
+        DL_E(DL_CAT_INPUT, "gatt", rc,
+             "disc_all_dscs failed idx=%u val=%u range=%u..%u", s_idx,
+             s_chrs[s_idx].val_handle, start, end);
         s_idx++;
         step_dsc();
     }
@@ -560,6 +650,14 @@ static void step_subscribe(void)
         set_state(HC_RUNNING);
         DL_I(DL_CAT_INPUT, "running subscribed=%u/%u map_reports=%u",
              s_st.subscribed, s_st.report_chrs, s_st.map_reports);
+        // 여기까지 왔으면 이 기기는 확실히 HOGP 마우스다. 그때만 기록한다.
+        {
+            struct ble_gap_conn_desc d;
+            if (ble_gap_conn_find(s_conn, &d) == 0) {
+                mouse_peer_save(&d.peer_id_addr);
+                s_st.bonded = true;
+            }
+        }
         return;
     }
     uint8_t v[2] = { 0x01, 0x00 };
@@ -635,11 +733,9 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
             return 0;
         }
         s_st.encrypted = true;
-        s_st.bonded = bond_count() > 0;
         DL_I(DL_CAT_INPUT, "encrypted bonds=%u", bond_count());
-        // 본딩이 생겼으니 페어링 창을 닫는다. 다음부터는 이 마우스만 받는다.
-        s_st.pair_window = false;
-        s_pair_until_us = 0;
+        // 여기서 창을 닫지 않는다. 암호화만으로는 이 기기가 마우스인지 알 수 없다.
+        // RUNNING(0x1812 + 리포트 구독)까지 가야 마우스로 확정하고 그때 기록한다.
         set_state(HC_DISC_SVC);
         {
             ble_uuid16_t hid = BLE_UUID16_INIT(UUID16_HID);
@@ -708,17 +804,40 @@ static void on_host_sync(uint8_t own_addr_type)
 {
     s_own_addr_type = own_addr_type;
     s_synced = true;
-    uint8_t n = bond_count();
-    s_st.bonded = n > 0;
-    if (n == 0) {
-        // 본딩이 없으면 창을 열어 둔다. 콘솔 접근 없이 첫 페어링이 되게 한다.
+    mouse_peer_load();
+
+    // 저장된 본딩을 전부 찍는다. 어느 것이 애플TV 고 어느 것이 마우스인지 눈으로 가른다.
+    {
+        ble_addr_t peers[8];
+        int n = 0;
+        if (ble_store_util_bonded_peers(peers, &n, 8) == 0) {
+            DL_I(DL_CAT_INPUT, "bonded peers=%d", n);
+            for (int i = 0; i < n; i++) {
+                bool mine = s_have_mouse_peer &&
+                            memcmp(s_mouse_peer.val, peers[i].val, 6) == 0;
+                DL_I(DL_CAT_INPUT,
+                     "  bond[%d] %02x:%02x:%02x:%02x:%02x:%02x type=%u mouse=%d",
+                     i, peers[i].val[5], peers[i].val[4], peers[i].val[3],
+                     peers[i].val[2], peers[i].val[1], peers[i].val[0],
+                     peers[i].type, (int)mine);
+            }
+        }
+    }
+
+    s_st.bonded = s_have_mouse_peer;
+    if (!s_have_mouse_peer) {
+        // 마우스 기록이 없으면 창을 계속 열어 둔다. 본딩 저장소에 애플TV 항목이 있어도
+        // 상관하지 않는다 — 그것 때문에 창을 닫으면 마우스가 영영 못 붙는다.
         s_st.pair_window = true;
         s_pair_until_us = 0;
         DL_W(DL_CAT_INPUT,
-             "본딩 없음 — 페어링 창을 계속 열어 둔다. 마우스 바닥 버튼 5초 길게 누름");
+             "마우스 기록 없음 — 페어링 창을 계속 열어 둔다. 바닥 버튼 5초 길게 누름");
     } else {
         s_st.pair_window = false;
-        DL_I(DL_CAT_INPUT, "본딩 %u건 — 그 기기만 받는다 ('m' 으로 창을 연다)", n);
+        DL_I(DL_CAT_INPUT,
+             "마우스 기록 있음 %02x:%02x:%02x:%02x:%02x:%02x — 그 기기만 받는다",
+             s_mouse_peer.val[5], s_mouse_peer.val[4], s_mouse_peer.val[3],
+             s_mouse_peer.val[2], s_mouse_peer.val[1], s_mouse_peer.val[0]);
     }
     scan_start();
 }
@@ -762,7 +881,8 @@ void hidcent_open_pair_window(uint32_t ms)
 void hidcent_forget_bonds(void)
 {
     int rc = ble_store_clear();
-    DL_W(DL_CAT_CFG, "bonds cleared rc=%d", rc);
+    mouse_peer_clear();
+    DL_W(DL_CAT_CFG, "bonds + mouse peer cleared rc=%d", rc);
     s_st.bonded = false;
     hidcent_open_pair_window(PAIR_WINDOW_DEFAULT_MS);
     if (s_conn != BLE_HS_CONN_HANDLE_NONE) {
