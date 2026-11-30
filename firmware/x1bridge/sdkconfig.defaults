@@ -22,6 +22,10 @@ CONFIG_BT_NIMBLE_SM_LEGACY=y
 CONFIG_BT_NIMBLE_SM_SC=y
 CONFIG_BT_NIMBLE_MAX_BONDS=3
 
+# NimBLE 호스트 로그를 경고 이상만 남긴다. INFO 로 두면 notify 한 건마다 두 줄이 찍혀
+# 100Hz 리포트에서 초당 200줄이 되고, 우리 진단 로그가 콘솔에서 전부 묻힌다.
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+
 # --- 콘솔: 내장 USB (USB Serial/JTAG) ---
 # 보드의 USB-C 하나로 플래싱과 로그를 모두 처리한다. 맥에 툴체인을 깔지 않는다.
 CONFIG_ESP_CONSOLE_UART_DEFAULT=n

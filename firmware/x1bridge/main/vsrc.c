@@ -14,7 +14,7 @@
 #define VSRC_SWEEP_PX   600.0f  // 좌우 왕복 폭
 #define VSRC_STEP_PX    10      // STEP 모드 1회 이동량
 
-static vsrc_mode_t s_mode = VSRC_CIRCLE;
+static vsrc_mode_t s_mode = VSRC_OFF;
 static uint32_t    s_ticks, s_sent, s_skipped;
 
 static const char *k_mode_name[VSRC_MODE_COUNT] = {

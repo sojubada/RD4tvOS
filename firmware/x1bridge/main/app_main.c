@@ -33,6 +33,7 @@
 #include "diaglog.h"
 #include "driver/gpio.h"
 #include "hidcent.h"
+#include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -41,7 +42,7 @@
 #include "vsrc.h"
 #include "x1_profile.h"
 
-#define FW_VERSION  "x1bridge 0.2.0"
+#define FW_VERSION  "x1bridge 0.3.0"
 #define LED_GPIO    8        // ESP32-C3 SuperMini 내장 LED. 보드가 다르면 여기만 바꾼다.
 #define LED_ACTIVE_LOW 1
 
@@ -248,6 +249,11 @@ void app_main(void)
         err = nvs_flash_init();
     }
 
+    // NimBLE 호스트는 notify 한 건마다 INFO 두 줄을 찍는다. 100Hz 리포트에서는 초당
+    // 200줄이 되어 우리 진단 로그가 전부 묻힌다. 경고 이상만 남긴다.
+    // (릴리즈 최소화 원칙: 로그를 "더 보려고"가 아니라 "볼 수 있게" 하는 수정이다.)
+    esp_log_level_set("NimBLE", ESP_LOG_WARN);
+
     dl_init();
     DL_I(DL_CAT_SYS, "boot %s heap=%" PRIu32 " nvs=%d", FW_VERSION,
          (uint32_t)esp_get_free_heap_size(), (int)err);
@@ -259,6 +265,9 @@ void app_main(void)
     x1_init();        // 호스트 설정 + GATT 등록 (태스크는 아직 안 뜬다)
     hidcent_init();   // 본딩 저장소 + 동기 훅 — 호스트가 뜨기 전에 꽂는다
     x1_start();       // 여기서 호스트 태스크가 뜬다
+    // 가상 패턴은 꺼진 채로 띄운다. 1단계에서 경로가 증명됐으므로 이제는 실제 마우스
+    // 리포트와 겹쳐 커서를 떨게 만들 뿐이다. 다시 보려면 콘솔 'p'.
+    vsrc_set_mode(VSRC_OFF);
     vsrc_start();
     print_help();
 
@@ -278,8 +287,8 @@ void app_main(void)
         led_update();
         hidcent_tick();
 
-        // 30초 하트비트. 강제종료·행업의 마지막 지점을 남긴다.
-        if (++beat % 600 == 0) {
+        // 15초 하트비트. 출력 전용 콘솔(esptool-js)에서도 진행이 보이게 한다.
+        if (++beat % 300 == 0) {
             x1_status_t st;
             x1_get_status(&st);
             hc_status_t hc;
