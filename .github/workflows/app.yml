@@ -34,7 +34,24 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_16.app || xcode-select -p
+        shell: bash
+        run: |
+          set -eu
+          echo "설치된 Xcode:"
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          echo "설치된 시뮬레이터 런타임:"
+          xcrun simctl runtime list 2>/dev/null | head -20 || true
+          # actool 은 기기(appletvos) 빌드에서도 '그 Xcode 의 시뮬레이터 SDK 에 맞는
+          # 런타임이 설치돼 있는지' 를 검사한다. Xcode 16.0 을 고르면 러너에 해당
+          # tvOS 시뮬레이터 런타임이 없어 아이콘 컴파일이 깨진다.
+          # 16.x 중 가장 최신을, 없으면 전체 최신을 고른다.
+          X=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "${X:-}" ] || X=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "${X:-}" ] || X=/Applications/Xcode.app
+          echo "선택: $X"
+          sudo xcode-select -s "$X"
+          xcodebuild -version
+          echo "appletvos SDK: $(xcrun --sdk appletvos --show-sdk-version 2>/dev/null || echo '?')'
 
       - name: Build RD4tvOS
         id: build
