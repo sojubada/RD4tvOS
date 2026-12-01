@@ -10,6 +10,10 @@ on:
         description: '릴리즈까지 만들기 (애플TV 설치용)'
         type: boolean
         default: false
+      version:
+        description: '표시 버전 (태그는 v<버전>)'
+        required: false
+        default: '0.1.0'
       freerdp_ref:
         description: 'FreeRDP 태그 (비우면 최신 3.x)'
         required: false
@@ -39,6 +43,7 @@ jobs:
         env:
           FREERDP_REF: ${{ inputs.freerdp_ref != '' && inputs.freerdp_ref || 'auto' }}
           DEPLOY_TARGET: '16.0'
+          APP_VERSION: ${{ inputs.version != '' && inputs.version || '0.1.0' }}
           WORK: ${{ runner.temp }}/app-work
           OUT: ${{ github.workspace }}/app-out
         run: |
@@ -75,7 +80,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="app-${{ github.run_number }}"
+          V="${{ inputs.version != '' && inputs.version || '0.1.0' }}"
+          TAG="v$V"
+          # 같은 버전으로 다시 올릴 때 태그가 겹치면 빌드 번호를 붙인다.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            TAG="v$V-b${{ github.run_number }}"
+          fi
+          {
+            echo "애플TV용 원격 데스크탑. TrollStore 로 설치한다."
+            echo ""
+            echo "입력 3종: X1 마우스 중계기(BLE) / 블루투스 키보드(한·영, 한자 포함) / 컨트롤러."
+            echo "화면: 윈도우 RDP. 맥 VNC 는 다음 단계."
+            echo "접속 정보는 앱 안에서 넣는다. 비밀번호는 이 기기의 키체인에만 저장된다."
+            echo ""
+            echo "처음 실행하면 연결이 비어 있다. '새 연결' 에서 주소·계정을 넣는다."
+            echo "세션 중 재생/일시정지 버튼은 상태 표시, 메뉴 버튼은 종료다."
+          } > /tmp/notes.md
           gh release create "$TAG" app-out/rd4tvos.ipa \
-            --title "RD4tvOS (build ${{ github.run_number }})" \
-            --notes "원격 데스크탑 앱. 애플TV 에서 TrollStore 로 설치한다."
+            --title "RD4tvOS $V" --notes-file /tmp/notes.md

@@ -13,6 +13,7 @@ WORK="${WORK:-$PWD/app-work}"
 OUT="${OUT:-$PWD/app-out}"
 DEPLOY_TARGET="${DEPLOY_TARGET:-16.0}"
 FREERDP_REF="${FREERDP_REF:-auto}"
+APP_VERSION="${APP_VERSION:-0.1.0}"
 PREFIX="$WORK/prefix"
 
 mkdir -p "$WORK" "$OUT"
@@ -136,6 +137,7 @@ cmake -S "$ROOT" -B "$WORK/build-app" -G Xcode \
   -DWINPR_LIBRARY="$WINPR_LIB" \
   -DFREERDP_LIBRARY="$FREERDP_LIB" \
   -DOPENSSL_ROOT="$OPENSSL_ROOT" \
+  -DAPP_VERSION="$APP_VERSION" \
   -DAPP_BUILD="${GITHUB_RUN_NUMBER:-1}" \
   > "$OUT/app-configure.log" 2>&1 || { tail -40 "$OUT/app-configure.log"; exit 1; }
 cmake --build "$WORK/build-app" --config Release > "$OUT/app-build.log" 2>&1 || {

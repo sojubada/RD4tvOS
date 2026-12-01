@@ -279,8 +279,21 @@ static BOOL rd_authenticate_ex(freerdp *instance, char **username, char **passwo
     freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, FALSE);
     freerdp_settings_set_bool(s, FreeRDP_RedirectClipboard, FALSE);
 
-    // TV 는 보통 유선이거나 가까운 와이파이다. LAN 프로파일로 둔다.
-    freerdp_settings_set_uint32(s, FreeRDP_ConnectionType, CONNECTION_TYPE_LAN);
+    // 연결 프로파일은 주소를 보고 가른다. 같은 네트워크면 LAN, 포트 포워딩이나 DDNS 로
+    // 인터넷을 거치면 대역·지연이 전혀 다르므로 WAN 으로 둬야 한다. LAN 고정으로 두면
+    // 서버가 화질을 과하게 올려 끊긴다.
+    BOOL privateNet = [RDRdpSession isPrivateHost:h.hostname];
+    freerdp_settings_set_uint32(s, FreeRDP_ConnectionType,
+                                privateNet ? CONNECTION_TYPE_LAN : CONNECTION_TYPE_WAN);
+    if (!privateNet) {
+        // 인터넷 경유에서는 보내는 양을 줄이는 쪽이 체감이 낫다.
+        freerdp_settings_set_bool(s, FreeRDP_DisableWallpaper, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_DisableThemes, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_DisableMenuAnims, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_AllowFontSmoothing, FALSE);
+        DLogW(DLCatNetwork, @"외부 주소로 접속한다 — WAN 프로파일, 효과 끔. "
+                             @"RDP 를 인터넷에 열어 두는 동안에는 계정 잠금 정책을 켜 두십시오.");
+    }
     if (h.disableWallpaper) freerdp_settings_set_bool(s, FreeRDP_DisableWallpaper, TRUE);
     if (h.disableThemes)    freerdp_settings_set_bool(s, FreeRDP_DisableThemes, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_DisableFullWindowDrag, TRUE);
@@ -476,6 +489,30 @@ done:
         }];
         _thread = nil;
     }
+}
+
+/// 사설 대역인가. RFC1918 + 링크로컬 + 루프백 + .local 을 사설로 본다.
+/// DDNS 이름(iptime.org 등)은 외부로 본다 — 이름만으로는 안에 있는지 알 수 없다.
++ (BOOL)isPrivateHost:(NSString *)host {
+    if (host.length == 0) return YES;
+    NSString *h = host.lowercaseString;
+    if ([h isEqualToString:@"localhost"] || [h hasSuffix:@".local"]) return YES;
+
+    NSArray<NSString *> *p = [h componentsSeparatedByString:@"."];
+    if (p.count != 4) return NO;   // 이름이면 외부로 본다
+    int o[4] = {0};
+    for (NSUInteger i = 0; i < 4; i++) {
+        NSScanner *sc = [NSScanner scannerWithString:p[i]];
+        int v = 0;
+        if (![sc scanInt:&v] || !sc.isAtEnd || v < 0 || v > 255) return NO;
+        o[i] = v;
+    }
+    if (o[0] == 10) return YES;
+    if (o[0] == 127) return YES;
+    if (o[0] == 192 && o[1] == 168) return YES;
+    if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return YES;
+    if (o[0] == 169 && o[1] == 254) return YES;
+    return NO;
 }
 
 - (NSString *)_humanError:(uint32_t)code raw:(const char *)raw {

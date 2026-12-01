@@ -12,6 +12,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface RDRdpSession : NSObject <RDSession>
+/// 사설 대역 주소인가. 연결 프로파일(LAN/WAN)을 가르는 데 쓴다.
++ (BOOL)isPrivateHost:(NSString *)host;
 @end
 
 NS_ASSUME_NONNULL_END
