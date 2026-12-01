@@ -45,6 +45,8 @@ add_executable(rd4tvos MACOSX_BUNDLE
   src/session/RDRdpSession.m
 
   src/ui/RDTheme.m
+  src/ui/RDSonarView.m
+  src/ui/RDContactCell.m
   src/ui/RDHostListViewController.m
   src/ui/RDHostEditViewController.m
   src/ui/RDSessionViewController.m
@@ -94,6 +96,18 @@ if(FW_COREMEDIA)
 endif()
 if(FW_COREVIDEO)
   target_link_libraries(rd4tvos PRIVATE ${FW_COREVIDEO})
+endif()
+
+# 아이콘·상단선반. tvOS 아이콘은 평면 이미지가 아니라 레이어드(패럴랙스) 구조여서
+# 자산 카탈로그를 거쳐야 한다. app/tools/make_icons.py 가 생성한다.
+set(RD_ASSETS ${CMAKE_CURRENT_SOURCE_DIR}/Assets.xcassets)
+if(EXISTS ${RD_ASSETS})
+  target_sources(rd4tvos PRIVATE ${RD_ASSETS})
+  set_source_files_properties(${RD_ASSETS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+  set_target_properties(rd4tvos PROPERTIES
+    XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "App Icon & Top Shelf Image")
+else()
+  message(WARNING "Assets.xcassets 가 없다 — 아이콘 없이 빌드한다")
 endif()
 
 set_target_properties(rd4tvos PROPERTIES

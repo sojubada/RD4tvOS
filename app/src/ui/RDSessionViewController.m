@@ -173,8 +173,10 @@
 // ---------------------------------------------------------------- 커서
 
 - (CALayer *)_makeCursorLayer {
-    // 3m 거리에서 보이려면 데스크톱 커서보다 훨씬 커야 한다.
-    const CGFloat w = 36, h = 56;
+    // 처음엔 36x56 으로 그렸는데 실사용에서 너무 크고 하얬다. 데스크톱 커서보다는
+    // 커야 하지만(3m 거리) 화면을 가려서는 안 된다. 테두리를 또렷하게 해서
+    // 크기 대신 대비로 보이게 한다.
+    const CGFloat w = 22, h = 34;
     CAShapeLayer *l = [CAShapeLayer layer];
     UIBezierPath *p = [UIBezierPath bezierPath];
     [p moveToPoint:CGPointMake(0, 0)];
@@ -186,13 +188,16 @@
     [p addLineToPoint:CGPointMake(w, h * 0.62)];
     [p closePath];
     l.path = p.CGPath;
-    l.fillColor = UIColor.whiteColor.CGColor;
-    l.strokeColor = UIColor.blackColor.CGColor;
-    l.lineWidth = 3;
+    // 순백 대신 아주 옅은 청록을 섞는다. 흰 배경(문서·탐색기) 위에서 덜 눈부시고
+    // 어두운 배경에서는 그대로 잘 보인다.
+    l.fillColor = [UIColor colorWithRed:0.95 green:0.98 blue:1.0 alpha:1].CGColor;
+    l.strokeColor = [UIColor colorWithWhite:0.06 alpha:0.95].CGColor;
+    l.lineWidth = 2;
+    l.lineJoin = kCALineJoinRound;
     l.shadowColor = UIColor.blackColor.CGColor;
-    l.shadowOpacity = 0.6;
-    l.shadowRadius = 6;
-    l.shadowOffset = CGSizeMake(0, 2);
+    l.shadowOpacity = 0.45;
+    l.shadowRadius = 3;
+    l.shadowOffset = CGSizeMake(0.5, 1.5);
     l.bounds = CGRectMake(0, 0, w + 8, h + 8);
     l.anchorPoint = CGPointZero;
     return l;

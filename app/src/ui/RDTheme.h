@@ -7,8 +7,11 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface RDTheme : NSObject
-+ (UIColor *)background;      // 화면 바탕
-+ (UIColor *)surface;         // 카드·행
++ (UIColor *)background;      // 심연 — 그라디언트의 바깥
++ (UIColor *)depth;           // 수심 — 그라디언트의 원점 쪽
++ (UIColor *)surface;         // 카드
++ (UIColor *)signal;          // 신호 청록 — 링·글리프·값
++ (UIColor *)beacon;          // 호박색 — 포커스에만
 + (UIColor *)text;
 + (UIColor *)textDim;
 + (UIColor *)accent;
@@ -17,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (UIFont *)rowTitleFont;     // 목록 행 제목
 + (UIFont *)bodyFont;
 + (UIFont *)monoFont;
++ (UIFont *)monoSmallFont;
 + (UIFont *)captionFont;
 @end
 

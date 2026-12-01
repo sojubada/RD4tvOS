@@ -150,6 +150,12 @@ APP="$(find "$WORK/build-app" -maxdepth 3 -name 'rd4tvos.app' -type d | head -1)
 [ -n "$APP" ] || { echo "앱 번들을 찾지 못했다"; tail -40 "$OUT/app-build.log"; exit 1; }
 echo "  app = $APP"
 otool -lv "$APP/rd4tvos" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/(platform|minos)/{print "  "$1" "$2}' | head -2
+if [ -f "$APP/Assets.car" ]; then
+  echo "  Assets.car = $(wc -c < "$APP/Assets.car") bytes"
+else
+  echo "  경고: Assets.car 가 없다 — 아이콘이 기본값으로 뜬다"
+  grep -iE "actool|asset" "$OUT/app-build.log" | tail -5 || true
+fi
 
 # ------------------------------------------------------------ 5. IPA 포장
 say "5. IPA 포장"

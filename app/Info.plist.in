@@ -24,6 +24,11 @@
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>${DEPLOYMENT_TARGET}</string>
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<string>App Icon</string>
+	</dict>
 	<key>UIDeviceFamily</key>
 	<array>
 		<integer>3</integer>
