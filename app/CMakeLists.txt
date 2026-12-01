@@ -105,7 +105,11 @@ if(EXISTS ${RD_ASSETS})
   target_sources(rd4tvos PRIVATE ${RD_ASSETS})
   set_source_files_properties(${RD_ASSETS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
   set_target_properties(rd4tvos PROPERTIES
-    XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "App Icon & Top Shelf Image")
+    XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "App Icon & Top Shelf Image"
+    # 기기 전용으로 못 박는다. 열어 두면 actool 이 시뮬레이터 자산까지 만들려다
+    # 러너에 tvOS 시뮬레이터 런타임이 없어 깨진다.
+    XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS "appletvos"
+    XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_SKIP_APP_STORE_DEPLOYMENT "YES")
 else()
   message(WARNING "Assets.xcassets 가 없다 — 아이콘 없이 빌드한다")
 endif()

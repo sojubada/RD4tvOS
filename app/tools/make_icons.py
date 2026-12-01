@@ -77,7 +77,8 @@ def layer_back(w, h):
     d = ImageDraw.Draw(img)
     d.ellipse([ox - gr, oy - gr, ox + gr, oy + gr], fill=SIGNAL + (255,))
 
-    return _done(img, w, h)
+    # 맨 아래 겹은 완전 불투명이어야 한다. 알파 채널 자체를 없애 의심을 지운다.
+    return _done(img, w, h).convert("RGB")
 
 
 def layer_middle(w, h):
@@ -184,8 +185,12 @@ def imageset(dirpath, entries):
 
 
 def imagestack(stack_dir, w, h, layers):
+    # Contents.json 의 layers 는 '위에서 아래' 순서다. 마지막 항목이 맨 아래 겹이고,
+    # actool 은 그 겹이 완전 불투명하기를 요구한다("must be a fully opaque bitmap").
+    # 호출부는 뒤->앞 순으로 넘기므로 여기서 뒤집는다.
+    ordered = list(reversed(layers))
     write_json(os.path.join(stack_dir, "Contents.json"),
-               {"layers": [{"filename": "%s.imagestacklayer" % n} for n, _ in layers],
+               {"layers": [{"filename": "%s.imagestacklayer" % n} for n, _ in ordered],
                 "info": {"version": 1, "author": "xcode"}})
     for name, fn in layers:
         ld = os.path.join(stack_dir, "%s.imagestacklayer" % name)
@@ -209,8 +214,6 @@ def main():
         "assets": [
             {"filename": "App Icon.imagestack", "idiom": "tv", "role": "primary-app-icon",
              "size": "400x240"},
-            {"filename": "App Icon - App Store.imagestack", "idiom": "tv-marketing",
-             "role": "primary-app-icon", "size": "1280x768"},
             {"filename": "Top Shelf Image.imageset", "idiom": "tv",
              "role": "top-shelf-image", "size": "1920x720"},
             {"filename": "Top Shelf Image Wide.imageset", "idiom": "tv",
@@ -221,8 +224,8 @@ def main():
 
     layers = [("Back", layer_back), ("Middle", layer_middle), ("Front", layer_front)]
     imagestack(os.path.join(brand, "App Icon.imagestack"), 400, 240, layers)
-    # App Store 아이콘은 1x 만 쓴다. imagestack 규격은 같다.
-    imagestack(os.path.join(brand, "App Icon - App Store.imagestack"), 1280, 768, layers)
+    # App Store(tv-marketing) 아이콘은 만들지 않는다. 앱스토어에 올리지 않고,
+    # actool 이 그 자산을 처리하려고 tvOS 시뮬레이터 런타임을 찾다가 CI 에서 깨진다.
 
     imageset(os.path.join(brand, "Top Shelf Image.imageset"), [
         ("top_1x.png", "1x", top_shelf(1920, 720)),
