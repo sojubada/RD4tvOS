@@ -42,7 +42,18 @@ jobs:
 
   macos:
     needs: firmware
-    runs-on: macos-15
+    # 두 아키텍처를 따로 만든다. macos-15 는 애플 실리콘이라 arm64 전용이 나오고,
+    # 인텔 맥에서는 "이 Mac 에서 지원되지 않습니다" 가 뜬다(실사용에서 확인).
+    # macos-13 은 인텔이고, 그 결과물은 애플 실리콘에서도 로제타로 돈다.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-13
+            arch: intel
+          - runner: macos-15
+            arch: apple-silicon
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,6 +72,7 @@ jobs:
         working-directory: tools/bridgetool
         run: |
           set -eu
+          echo "러너 아키텍처: $(uname -m)"
           pyinstaller --noconfirm --clean --windowed \
             --name "X1 Bridge Tool" \
             --osx-bundle-identifier io.github.sojubada.x1bridgetool \
@@ -68,7 +80,12 @@ jobs:
             --collect-all serial \
             --add-data "firmware/x1bridge-merged.bin:firmware" \
             bridgetool.py
-          ls -la dist
+          # 애플 실리콘은 서명이 없는 바이너리를 실행 자체를 거부한다.
+          # 개발자 인증서가 없으므로 애드혹(-) 으로 서명한다.
+          codesign --force --deep --sign - "dist/X1 Bridge Tool.app"
+          codesign --verify --verbose=2 "dist/X1 Bridge Tool.app" || true
+          echo "바이너리 아키텍처:"
+          lipo -archs "dist/X1 Bridge Tool.app/Contents/MacOS/X1 Bridge Tool"
       - name: Make .dmg
         working-directory: tools/bridgetool
         run: |
@@ -76,14 +93,14 @@ jobs:
           mkdir -p dmgroot
           cp -R "dist/X1 Bridge Tool.app" dmgroot/
           ln -s /Applications dmgroot/Applications
-          cp ../../docs/BRIDGE_TOOL.md dmgroot/"읽어보기.md" 2>/dev/null || true
+          cp ../../docs/BRIDGE_TOOL.md "dmgroot/읽어보기.md" 2>/dev/null || true
           hdiutil create -volname "X1 Bridge Tool" -srcfolder dmgroot \
-            -ov -format UDZO "X1BridgeTool-mac.dmg"
-          ls -la X1BridgeTool-mac.dmg
+            -ov -format UDZO "X1BridgeTool-mac-${{ matrix.arch }}.dmg"
+          ls -la X1BridgeTool-mac-${{ matrix.arch }}.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: X1BridgeTool-mac
-          path: tools/bridgetool/X1BridgeTool-mac.dmg
+          name: X1BridgeTool-mac-${{ matrix.arch }}
+          path: tools/bridgetool/X1BridgeTool-mac-${{ matrix.arch }}.dmg
           if-no-files-found: error
 
   windows:
