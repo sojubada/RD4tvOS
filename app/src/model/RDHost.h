@@ -2,6 +2,7 @@
 //
 // 비밀번호는 여기 저장하지 않는다. 키체인에만 넣고, 이 객체는 계정 식별자만 들고 있다.
 // 자격증명을 코드·CI·저장소 어디에도 넣지 않는다는 것이 이 프로젝트의 보안 결정사항이다.
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
