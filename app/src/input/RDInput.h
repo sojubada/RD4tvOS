@@ -3,6 +3,7 @@
 // 마우스·키보드·조이스틱은 어느 하나도 선택적 기능이 아니다(프로젝트 요구사항).
 // 세 입력을 여기서 정의한 공통 이벤트로 정규화하고, 화면 백엔드(RDP/VNC)는
 // 그 이벤트만 받는다. 백엔드가 바뀌어도 입력 코드를 다시 쓰지 않기 위해서다.
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
