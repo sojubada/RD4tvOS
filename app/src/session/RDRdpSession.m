@@ -182,11 +182,20 @@ static DWORD rd_verify_cert(freerdp *instance, const char *host, UINT16 port,
     return 2;   // 2 = 이번 연결과 이후 모두 수락
 }
 
-static BOOL rd_authenticate(freerdp *instance, char **username, char **password,
-                            char **domain) {
+static BOOL rd_authenticate_ex(freerdp *instance, char **username, char **password,
+                               char **domain, rdp_auth_reason reason) {
     // 자격증명은 이미 settings 에 넣었다. 여기서 되물으면 접속이 막힌다.
+    // (3.25.0 부터 Authenticate 대신 AuthenticateEx 를 쓴다. reason 으로 어느 단계인지 안다.)
     RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)instance->context)->owner);
-    [self_ _setState:RDSessionAuthenticating detail:@"NLA"];
+    NSString *why = @"인증";
+    switch (reason) {
+    case AUTH_NLA: why = @"NLA"; break;
+    case AUTH_TLS: why = @"TLS"; break;
+    case AUTH_RDP: why = @"RDP 보안"; break;
+    default: break;
+    }
+    DLogI(DLCatAuth, @"auth 요청 reason=%d (%@)", (int)reason, why);
+    [self_ _setState:RDSessionAuthenticating detail:why];
     return TRUE;
 }
 
@@ -400,7 +409,7 @@ static BOOL rd_authenticate(freerdp *instance, char **username, char **password,
         _instance->PreConnect = rd_pre_connect;
         _instance->PostConnect = rd_post_connect;
         _instance->PostDisconnect = rd_post_disconnect;
-        _instance->Authenticate = rd_authenticate;
+        _instance->AuthenticateEx = rd_authenticate_ex;
         _instance->VerifyCertificateEx = rd_verify_cert;
 
         if (!freerdp_context_new(_instance)) {
