@@ -124,7 +124,7 @@
     _inputLabel.numberOfLines = 0;
 
     _spinner = [[UIActivityIndicatorView alloc]
-        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge];
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
     [_spinner startAnimating];
 
     UIStackView *sv = [[UIStackView alloc] initWithArrangedSubviews:@[_statusLabel, _inputLabel]];
@@ -237,7 +237,7 @@
     case RDSessionAuthenticating:
         _statusLabel.text = @"인증 중…";
         break;
-    case RDSessionConnected:
+    case RDSessionConnected: {
         _statusLabel.text = @"연결됨";
         [_spinner stopAnimating];
         _router.remoteSize = s.remoteSize;
@@ -248,6 +248,7 @@
             [self _setOverlayHidden:YES];
         });
         break;
+    }
     case RDSessionDisconnected:
         _statusLabel.text = @"연결이 끊어졌습니다";
         [self _setOverlayHidden:NO];
