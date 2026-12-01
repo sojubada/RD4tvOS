@@ -44,12 +44,13 @@ jobs:
     needs: firmware
     # 두 아키텍처를 따로 만든다. macos-15 는 애플 실리콘이라 arm64 전용이 나오고,
     # 인텔 맥에서는 "이 Mac 에서 지원되지 않습니다" 가 뜬다(실사용에서 확인).
-    # macos-13 은 인텔이고, 그 결과물은 애플 실리콘에서도 로제타로 돈다.
+    # macos-15-intel 이 현행 인텔 러너다(macos-13 은 대기만 하고 배정되지 않았다).
+    # 인텔 결과물은 애플 실리콘에서도 로제타로 돌아 사실상 안전한 쪽이다.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-13
+          - runner: macos-15-intel
             arch: intel
           - runner: macos-15
             arch: apple-silicon
