@@ -1,7 +1,7 @@
 #import "AppDelegate.h"
 
 #import "DiagLog.h"
-#import "DiagViewController.h"
+#import "RDHostListViewController.h"
 
 @implementation AppDelegate
 
@@ -15,7 +15,7 @@
           [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
 
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    self.window.rootViewController = [DiagViewController new];
+    self.window.rootViewController = [RDHostListViewController new];
     [self.window makeKeyAndVisible];
     return YES;
 }

@@ -32,7 +32,7 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode_16.app || xcode-select -p
 
-      - name: Build probe app
+      - name: Build RD4tvOS
         id: build
         continue-on-error: true
         shell: bash
@@ -66,16 +66,16 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rd4tvos-probe
+          name: rd4tvos-app
           path: app-out/
           if-no-files-found: warn
 
       - name: Create release
-        if: ${{ inputs.release && hashFiles('app-out/rd4tvos-probe.ipa') != '' }}
+        if: ${{ inputs.release && hashFiles('app-out/rd4tvos.ipa') != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="probe-1a-${{ github.run_number }}"
-          gh release create "$TAG" app-out/rd4tvos-probe.ipa \
-            --title "RD4tvOS Probe 1a (build ${{ github.run_number }})" \
-            --notes "NTLM 토큰 생성 시험(1a) + 키보드 프로브. 애플TV 에서 TrollStore 로 설치한다."
+          TAG="app-${{ github.run_number }}"
+          gh release create "$TAG" app-out/rd4tvos.ipa \
+            --title "RD4tvOS (build ${{ github.run_number }})" \
+            --notes "원격 데스크탑 앱. 애플TV 에서 TrollStore 로 설치한다."

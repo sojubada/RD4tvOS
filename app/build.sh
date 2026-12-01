@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RD4tvOS Probe 빌드 — 라이브러리부터 IPA 까지
+# RD4tvOS 빌드 — 라이브러리부터 IPA 까지
 #
 # 맥에 Xcode 가 없으므로 전부 CI 에서 돈다. 산출물 IPA 는 GitHub 릴리즈로 올려야
 # 애플TV 에 설치된다(릴리즈하지 않은 빌드물은 설치 불가).
@@ -90,44 +90,65 @@ fi
 
 # 설치 경로 구조를 추측하지 않고 찾아낸다
 WINPR_LIB="$(find "$PREFIX" "$WORK/build-libs" -name 'libwinpr3.a' 2>/dev/null | head -1)"
-WINPR_HDR="$(find "$PREFIX" "$WORK/FreeRDP/winpr/include" -path '*winpr/sspi.h' 2>/dev/null | head -1)"
-[ -n "$WINPR_LIB" ] || { echo "libwinpr3.a 를 찾지 못했다"; tail -30 "$OUT/libs-build.log"; exit 1; }
-[ -n "$WINPR_HDR" ] || { echo "winpr/sspi.h 를 찾지 못했다"; exit 1; }
-WINPR_INC="$(dirname "$(dirname "$WINPR_HDR")")"
-echo "  lib = $WINPR_LIB"
-echo "  inc = $WINPR_INC"
-p="$(otool -lv "$WINPR_LIB" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/platform/{print $2; exit}')"
-echo "  platform = $p"
-[ "$p" = "TVOS" ] || { echo "winpr 가 tvOS 가 아니다 ($p) — 중단"; exit 1; }
-
-# winpr 가 생성한 설정 헤더(winpr/config.h 등)도 필요하다
-GEN_INC=""
-for d in $(find "$WORK/build-libs" -path '*winpr/include' -type d 2>/dev/null | head -3); do
-  GEN_INC="$GEN_INC;$d"
+FREERDP_LIB="$(find "$PREFIX" "$WORK/build-libs" -name 'libfreerdp3.a' 2>/dev/null | head -1)"
+[ -n "$WINPR_LIB" ]   || { echo "libwinpr3.a 를 찾지 못했다"; tail -30 "$OUT/libs-build.log"; exit 1; }
+[ -n "$FREERDP_LIB" ] || { echo "libfreerdp3.a 를 찾지 못했다"; tail -30 "$OUT/libs-build.log"; exit 1; }
+echo "  winpr   = $WINPR_LIB"
+echo "  freerdp = $FREERDP_LIB"
+for f in "$WINPR_LIB" "$FREERDP_LIB"; do
+  p="$(otool -lv "$f" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/platform/{print $2; exit}')"
+  echo "  $(basename "$f") platform=$p"
+  [ "$p" = "TVOS" ] || { echo "$(basename "$f") 가 tvOS 가 아니다 ($p) — 중단"; exit 1; }
 done
+
+# 헤더 경로를 모은다. 소스 트리의 공개 헤더와 빌드 트리의 생성 헤더가 둘 다 필요하다
+# (freerdp/config.h, freerdp/settings_keys.h, winpr/config.h 는 CMake 가 만든다).
+INC_LIST="$WORK/FreeRDP/include;$WORK/FreeRDP/winpr/include"
+for d in $(find "$WORK/build-libs" -type d \( -path '*/include' \) 2>/dev/null); do
+  if [ -f "$d/freerdp/config.h" ] || [ -f "$d/winpr/config.h" ] \
+     || [ -f "$d/freerdp/settings_keys.h" ] || [ -f "$d/freerdp/version.h" ] \
+     || [ -f "$d/winpr/version.h" ] || [ -f "$d/freerdp/build-config.h" ]; then
+    INC_LIST="$INC_LIST;$d"
+  fi
+done
+echo "  include dirs:"
+echo "$INC_LIST" | tr ';' '\n' | sed 's/^/    /'
+# 생성 헤더를 하나도 못 찾았으면 링크는 돼도 컴파일에서 깨진다. 여기서 끊는다.
+echo "$INC_LIST" | tr ';' '\n' | while read -r d; do
+  [ -f "$d/freerdp/settings_keys.h" ] && echo FOUND_KEYS
+done | grep -q FOUND_KEYS || {
+  echo "freerdp/settings_keys.h 를 찾지 못했다 — 생성 헤더 경로를 못 잡았다"
+  find "$WORK/build-libs" -name 'settings_keys.h' 2>/dev/null | head -5
+  exit 1
+}
 
 # ------------------------------------------------------------- 4. 앱 빌드
 say "4. 앱 빌드"
 cmake -S "$ROOT" -B "$WORK/build-app" -G Xcode \
   -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" -DPLATFORM=TVOS \
   -DDEPLOYMENT_TARGET="$DEPLOY_TARGET" -DENABLE_BITCODE=OFF -DENABLE_ARC=ON \
-  -DWINPR_INCLUDE_DIR="$WINPR_INC${GEN_INC}" \
+  -DFREERDP_INCLUDE_DIRS="$INC_LIST" \
   -DWINPR_LIBRARY="$WINPR_LIB" \
+  -DFREERDP_LIBRARY="$FREERDP_LIB" \
   -DOPENSSL_ROOT="$OPENSSL_ROOT" \
   -DAPP_BUILD="${GITHUB_RUN_NUMBER:-1}" \
-  > "$OUT/app-configure.log" 2>&1
-cmake --build "$WORK/build-app" --config Release > "$OUT/app-build.log" 2>&1
+  > "$OUT/app-configure.log" 2>&1 || { tail -40 "$OUT/app-configure.log"; exit 1; }
+cmake --build "$WORK/build-app" --config Release > "$OUT/app-build.log" 2>&1 || {
+  echo "--- 앱 빌드 오류 ---"
+  grep -E "error:|warning:" "$OUT/app-build.log" | head -40
+  exit 1
+}
 
-APP="$(find "$WORK/build-app" -maxdepth 3 -name 'rd4tvos-probe.app' -type d | head -1)"
+APP="$(find "$WORK/build-app" -maxdepth 3 -name 'rd4tvos.app' -type d | head -1)"
 [ -n "$APP" ] || { echo "앱 번들을 찾지 못했다"; tail -40 "$OUT/app-build.log"; exit 1; }
 echo "  app = $APP"
-otool -lv "$APP/rd4tvos-probe" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/(platform|minos)/{print "  "$1" "$2}' | head -2
+otool -lv "$APP/rd4tvos" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/(platform|minos)/{print "  "$1" "$2}' | head -2
 
 # ------------------------------------------------------------ 5. IPA 포장
 say "5. IPA 포장"
-rm -rf "$WORK/Payload" "$OUT/rd4tvos-probe.ipa"
+rm -rf "$WORK/Payload" "$OUT/rd4tvos.ipa"
 mkdir -p "$WORK/Payload"
 cp -R "$APP" "$WORK/Payload/"
-( cd "$WORK" && zip -qry "$OUT/rd4tvos-probe.ipa" Payload )
-ls -la "$OUT/rd4tvos-probe.ipa"
+( cd "$WORK" && zip -qry "$OUT/rd4tvos.ipa" Payload )
+ls -la "$OUT/rd4tvos.ipa"
 echo "완료. 애플TV 설치는 GitHub 릴리즈 URL 로만 가능하다."

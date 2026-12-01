@@ -1,0 +1,319 @@
+#import "RDSessionViewController.h"
+#import "RDHost.h"
+#import "RDTheme.h"
+#import "RDSession.h"
+#import "RDRdpSession.h"
+#import "RDInputRouter.h"
+#import "RDX1Mouse.h"
+#import "RDKeyboard.h"
+#import "RDGamepad.h"
+#import "DiagLog.h"
+
+@interface RDSessionViewController () <RDSessionDelegate, RDInputRouterDelegate>
+@end
+
+@implementation RDSessionViewController {
+    RDHost          *_host;
+    id<RDSession>    _session;
+    RDInputRouter   *_router;
+    RDX1Mouse       *_mouse;
+    RDKeyboard      *_keyboard;
+    RDGamepad       *_gamepad;
+
+    CALayer         *_screen;      // 원격 프레임
+    CALayer         *_cursor;      // 우리가 그리는 포인터
+    UIView          *_overlay;     // 상태 표시
+    UILabel         *_statusLabel;
+    UILabel         *_inputLabel;
+    UIActivityIndicatorView *_spinner;
+    NSTimer         *_statusTimer;
+    BOOL             _overlayPinned;
+}
+
+- (instancetype)initWithHost:(RDHost *)host {
+    if ((self = [super init])) _host = host;
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+
+    _screen = [CALayer layer];
+    _screen.contentsGravity = kCAGravityResizeAspect;
+    _screen.magnificationFilter = kCAFilterLinear;
+    _screen.minificationFilter = kCAFilterTrilinear;
+    _screen.frame = self.view.bounds;
+    [self.view.layer addSublayer:_screen];
+
+    _cursor = [self _makeCursorLayer];
+    [self.view.layer addSublayer:_cursor];
+
+    [self _buildOverlay];
+
+    // 입력 계층 — 세 입력을 모아 커서 하나로 만든다
+    _router = [RDInputRouter new];
+    _router.remoteSize = _host.effectiveSize;
+    _router.delegate = self;
+    [_router centerCursor];
+
+    _mouse = [[RDX1Mouse alloc] initWithRouter:_router];
+    _keyboard = [[RDKeyboard alloc] initWithRouter:_router];
+    _gamepad = [[RDGamepad alloc] initWithRouter:_router];
+
+    // 세션
+    if (_host.proto == RDProtocolRDP) {
+        _session = [[RDRdpSession alloc] initWithHost:_host];
+    } else {
+        // VNC 백엔드는 다음 단계다. 여기까지 오면 분명히 알려 준다.
+        [self _fatal:@"맥(VNC) 경로는 아직 들어가지 않았습니다"];
+        return;
+    }
+    _session.delegate = self;
+    _router.sink = _session;
+
+    [_router start];
+    [_mouse start];
+    [_keyboard start];
+    [_gamepad start];
+    [_session connect];
+
+    UITapGestureRecognizer *menu = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(_menuPressed)];
+    menu.allowedPressTypes = @[@(UIPressTypeMenu)];
+    [self.view addGestureRecognizer:menu];
+
+    UITapGestureRecognizer *pp = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(_toggleOverlay)];
+    pp.allowedPressTypes = @[@(UIPressTypePlayPause)];
+    [self.view addGestureRecognizer:pp];
+
+    _statusTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 target:self
+                                                  selector:@selector(_refreshStatus)
+                                                  userInfo:nil repeats:YES];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    _screen.frame = self.view.bounds;
+    [self _placeCursor:_router.cursor];
+}
+
+- (BOOL)prefersStatusBarHidden { return YES; }
+
+// 포커스 엔진이 끼어들면 입력이 우리 쪽으로 오지 않는다. 포커스 대상을 두지 않는다.
+- (NSArray<id<UIFocusEnvironment>> *)preferredFocusEnvironments { return @[]; }
+
+// ---------------------------------------------------------------- 오버레이
+
+- (void)_buildOverlay {
+    _overlay = [UIView new];
+    _overlay.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
+    _overlay.layer.cornerRadius = 16;
+    _overlay.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_overlay];
+
+    _statusLabel = [UILabel new];
+    _statusLabel.font = RDTheme.rowTitleFont;
+    _statusLabel.textColor = RDTheme.text;
+    _statusLabel.text = @"접속 중…";
+
+    _inputLabel = [UILabel new];
+    _inputLabel.font = RDTheme.captionFont;
+    _inputLabel.textColor = RDTheme.textDim;
+    _inputLabel.numberOfLines = 0;
+
+    _spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhiteLarge];
+    [_spinner startAnimating];
+
+    UIStackView *sv = [[UIStackView alloc] initWithArrangedSubviews:@[_statusLabel, _inputLabel]];
+    sv.axis = UILayoutConstraintAxisVertical;
+    sv.spacing = 8;
+    sv.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[_spinner, sv]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 24;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [_overlay addSubview:row];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_overlay.leadingAnchor constraintEqualToAnchor:self.view.layoutMarginsGuide.leadingAnchor],
+        [_overlay.topAnchor constraintEqualToAnchor:self.view.layoutMarginsGuide.topAnchor],
+        [row.topAnchor constraintEqualToAnchor:_overlay.topAnchor constant:22],
+        [row.bottomAnchor constraintEqualToAnchor:_overlay.bottomAnchor constant:-22],
+        [row.leadingAnchor constraintEqualToAnchor:_overlay.leadingAnchor constant:32],
+        [row.trailingAnchor constraintEqualToAnchor:_overlay.trailingAnchor constant:-32],
+    ]];
+}
+
+- (void)_toggleOverlay {
+    _overlayPinned = !_overlayPinned;
+    [self _setOverlayHidden:!_overlayPinned];
+}
+
+- (void)_setOverlayHidden:(BOOL)hidden {
+    if (_overlayPinned && hidden) return;
+    [UIView animateWithDuration:0.25 animations:^{
+        self->_overlay.alpha = hidden ? 0 : 1;
+    }];
+}
+
+- (void)_refreshStatus {
+    NSMutableArray *parts = [NSMutableArray array];
+    [parts addObject:[NSString stringWithFormat:@"마우스 %@", _mouse.statusLine]];
+    [parts addObject:[NSString stringWithFormat:@"키보드 %@", _keyboard.statusLine]];
+    [parts addObject:[NSString stringWithFormat:@"컨트롤러 %@", _gamepad.statusLine]];
+    if (_session) [parts addObject:_session.statusLine];
+    _inputLabel.text = [parts componentsJoinedByString:@"\n"];
+}
+
+// ---------------------------------------------------------------- 커서
+
+- (CALayer *)_makeCursorLayer {
+    // 3m 거리에서 보이려면 데스크톱 커서보다 훨씬 커야 한다.
+    const CGFloat w = 36, h = 56;
+    CAShapeLayer *l = [CAShapeLayer layer];
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(0, 0)];
+    [p addLineToPoint:CGPointMake(0, h)];
+    [p addLineToPoint:CGPointMake(w * 0.30, h * 0.74)];
+    [p addLineToPoint:CGPointMake(w * 0.50, h * 1.02)];
+    [p addLineToPoint:CGPointMake(w * 0.70, h * 0.92)];
+    [p addLineToPoint:CGPointMake(w * 0.50, h * 0.64)];
+    [p addLineToPoint:CGPointMake(w, h * 0.62)];
+    [p closePath];
+    l.path = p.CGPath;
+    l.fillColor = UIColor.whiteColor.CGColor;
+    l.strokeColor = UIColor.blackColor.CGColor;
+    l.lineWidth = 3;
+    l.shadowColor = UIColor.blackColor.CGColor;
+    l.shadowOpacity = 0.6;
+    l.shadowRadius = 6;
+    l.shadowOffset = CGSizeMake(0, 2);
+    l.bounds = CGRectMake(0, 0, w + 8, h + 8);
+    l.anchorPoint = CGPointZero;
+    return l;
+}
+
+/// 원격 좌표를 화면 좌표로 옮긴다. _screen 은 aspect-fit 이므로 레터박스를 감안한다.
+- (void)_placeCursor:(CGPoint)remote {
+    CGSize r = _session ? _session.remoteSize : _host.effectiveSize;
+    if (r.width < 1 || r.height < 1) return;
+    CGRect b = self.view.bounds;
+    CGFloat scale = MIN(b.size.width / r.width, b.size.height / r.height);
+    CGFloat ox = (b.size.width - r.width * scale) / 2.0;
+    CGFloat oy = (b.size.height - r.height * scale) / 2.0;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _cursor.position = CGPointMake(ox + remote.x * scale, oy + remote.y * scale);
+    [CATransaction commit];
+}
+
+- (void)inputRouterCursorDidMove:(CGPoint)remotePoint {
+    [self _placeCursor:remotePoint];
+}
+
+- (void)inputRouterSource:(RDInputSource)source available:(BOOL)available
+                     name:(NSString *)name {
+    [self _refreshStatus];
+    // 중계기가 붙으면 스틱 커서 폴백을 끈다. 둘이 겹치면 커서가 떤다.
+    if (source == RDInputSourceX1) {
+        _gamepad.cursorFallbackEnabled = !available;
+    }
+}
+
+// ---------------------------------------------------------------- 세션
+
+- (void)session:(id<RDSession>)s didChangeState:(RDSessionState)state
+         detail:(NSString *)detail {
+    switch (state) {
+    case RDSessionConnecting:
+        _statusLabel.text = [NSString stringWithFormat:@"%@ 에 접속 중…", _host.hostname];
+        break;
+    case RDSessionAuthenticating:
+        _statusLabel.text = @"인증 중…";
+        break;
+    case RDSessionConnected:
+        _statusLabel.text = @"연결됨";
+        [_spinner stopAnimating];
+        _router.remoteSize = s.remoteSize;
+        [_router centerCursor];
+        // 3초 뒤 오버레이를 접는다. 화면을 가리지 않게.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self _setOverlayHidden:YES];
+        });
+        break;
+    case RDSessionDisconnected:
+        _statusLabel.text = @"연결이 끊어졌습니다";
+        [self _setOverlayHidden:NO];
+        break;
+    case RDSessionFailed:
+        [_spinner stopAnimating];
+        _statusLabel.text = detail ?: @"실패";
+        [self _setOverlayHidden:NO];
+        break;
+    default: break;
+    }
+    [self _refreshStatus];
+}
+
+- (void)session:(id<RDSession>)s didProduceFrame:(CGImageRef)image size:(CGSize)size {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _screen.contents = (__bridge id)image;
+    [CATransaction commit];
+}
+
+- (void)session:(id<RDSession>)s didFailWithMessage:(NSString *)message code:(NSInteger)code {
+    [self _fatal:message];
+}
+
+- (void)_fatal:(NSString *)message {
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"연결하지 못했습니다"
+                         message:[NSString stringWithFormat:@"%@\n\n자세한 원인은 진단 화면의 로그에 남아 있습니다.", message]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"돌아가기"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *_) {
+        [self _close];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+// ---------------------------------------------------------------- 종료
+
+- (void)_menuPressed {
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:@"세션을 끝낼까요?"
+                         message:@"원격 PC 의 세션은 서버 설정에 따라 유지되거나 로그오프됩니다."
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"끝내기"
+                                          style:UIAlertActionStyleDestructive
+                                        handler:^(UIAlertAction *_) { [self _close]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"계속"
+                                          style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)_close {
+    [_statusTimer invalidate];
+    _statusTimer = nil;
+    [_session disconnect];
+    [_router stop];
+    [_mouse stop];
+    [_keyboard stop];
+    [_gamepad stop];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)dealloc {
+    [_statusTimer invalidate];
+}
+
+@end

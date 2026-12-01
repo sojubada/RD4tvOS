@@ -1,0 +1,590 @@
+#import "RDRdpSession.h"
+#import "RDHost.h"
+#import "RDKeymap.h"
+#import "DiagLog.h"
+
+#import <freerdp/freerdp.h>
+#import <freerdp/gdi/gdi.h>
+#import <freerdp/input.h>
+#import <freerdp/settings.h>
+#import <freerdp/update.h>
+#import <freerdp/codec/color.h>
+#import <winpr/synch.h>
+
+#import <pthread.h>
+
+// 프레임 전달 주기 상한. 60fps 로 올리면 CGImage 생성이 메인 스레드를 먹는다.
+static const NSTimeInterval kMinFrameInterval = 1.0 / 30.0;
+
+typedef struct {
+    rdpContext _p;
+    void      *owner;          // __bridge RDRdpSession
+} RDContext;
+
+@interface RDRdpSession ()
+@property (nonatomic) RDSessionState state;
+@property (nonatomic) CGSize remoteSize;
+@end
+
+@implementation RDRdpSession {
+    RDHost          *_host;
+    freerdp         *_instance;
+    RDContext       *_ctx;
+
+    NSThread        *_thread;
+    volatile BOOL    _stop;
+
+    pthread_mutex_t  _qlock;
+    NSMutableArray<dispatch_block_t> *_queue;
+
+    // 프레임 버퍼 — 세션 스레드가 채우고 메인 스레드가 읽는다
+    pthread_mutex_t  _fblock;
+    uint8_t         *_fb;
+    size_t           _fbBytes;
+    uint32_t         _fbW, _fbH, _fbStride;
+    NSTimeInterval   _lastFrameAt;
+
+    // 통계 — 숫자가 없는 로그는 다음 릴리즈를 부른다
+    uint64_t _frames, _framesDropped, _ptrEvents, _keyEvents, _wheelEvents;
+    uint32_t _lastError;
+    NSString *_traceId;
+    NSString *_detail;
+}
+
+@synthesize delegate;
+
+- (instancetype)initWithHost:(RDHost *)host {
+    if ((self = [super init])) {
+        _host = [host copy];
+        _queue = [NSMutableArray array];
+        pthread_mutex_init(&_qlock, NULL);
+        pthread_mutex_init(&_fblock, NULL);
+        _remoteSize = host.effectiveSize;
+        _state = RDSessionIdle;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self disconnect];
+    pthread_mutex_destroy(&_qlock);
+    pthread_mutex_destroy(&_fblock);
+    if (_fb) free(_fb);
+}
+
+- (NSString *)protocolName { return @"RDP"; }
+
+- (NSString *)statusLine {
+    return [NSString stringWithFormat:
+            @"%@ %.0fx%.0f  프레임 %llu(드롭 %llu)  포인터 %llu  키 %llu  오류 0x%08x",
+            [self _stateName], _remoteSize.width, _remoteSize.height,
+            _frames, _framesDropped, _ptrEvents, _keyEvents, _lastError];
+}
+
+- (NSString *)_stateName {
+    switch (_state) {
+    case RDSessionIdle: return @"대기";
+    case RDSessionConnecting: return @"접속 중";
+    case RDSessionAuthenticating: return @"인증 중";
+    case RDSessionConnected: return @"연결됨";
+    case RDSessionDisconnected: return @"끊김";
+    case RDSessionFailed: return @"실패";
+    }
+    return @"?";
+}
+
+- (void)_setState:(RDSessionState)s detail:(NSString *)detail {
+    _state = s;
+    _detail = detail;
+    DLogI(DLCatNetwork, @"state=%@ %@", [self _stateName], detail ?: @"");
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s2 = ws;
+        if (s2) [s2.delegate session:s2 didChangeState:s2.state detail:detail];
+    });
+}
+
+- (void)_failWith:(NSString *)msg code:(NSInteger)code {
+    DLogE(DLCatNetwork, @"rdp", code, @"%@", msg);
+    [self _setState:RDSessionFailed detail:msg];
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s = ws;
+        if (s) [s.delegate session:s didFailWithMessage:msg code:code];
+    });
+}
+
+// ---------------------------------------------------------------- 수명주기
+
+- (void)connect {
+    if (_thread) return;
+    _traceId = [DiagLog newTraceId];
+    _stop = NO;
+    [self _setState:RDSessionConnecting detail:_host.hostname];
+    _thread = [[NSThread alloc] initWithTarget:self selector:@selector(_run) object:nil];
+    _thread.name = @"rd4tvos.rdp";
+    // 기본 512KB 로는 FreeRDP 의 디코더 스택이 빠듯하다.
+    _thread.stackSize = 1024 * 1024;
+    [_thread start];
+}
+
+- (void)disconnect {
+    if (!_thread) return;
+    _stop = YES;
+    DLogI(DLCatNetwork, @"disconnect requested");
+}
+
+// ---------------------------------------------------------------- 콜백
+
+static BOOL rd_pre_connect(freerdp *instance) {
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)instance->context)->owner);
+    return [self_ _preConnect];
+}
+
+static BOOL rd_post_connect(freerdp *instance) {
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)instance->context)->owner);
+    return [self_ _postConnect];
+}
+
+static void rd_post_disconnect(freerdp *instance) {
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)instance->context)->owner);
+    [self_ _postDisconnect];
+}
+
+static BOOL rd_begin_paint(rdpContext *context) {
+    rdpGdi *gdi = context->gdi;
+    if (gdi && gdi->primary && gdi->primary->hdc && gdi->primary->hdc->hwnd) {
+        gdi->primary->hdc->hwnd->invalid->null = TRUE;
+        gdi->primary->hdc->hwnd->ninvalid = 0;
+    }
+    return TRUE;
+}
+
+static BOOL rd_end_paint(rdpContext *context) {
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)context)->owner);
+    [self_ _endPaint];
+    return TRUE;
+}
+
+static BOOL rd_desktop_resize(rdpContext *context) {
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)context)->owner);
+    return [self_ _desktopResize];
+}
+
+static DWORD rd_verify_cert(freerdp *instance, const char *host, UINT16 port,
+                            const char *common_name, const char *subject,
+                            const char *issuer, const char *fingerprint, DWORD flags) {
+    // 집 안 LAN 의 자기 PC 가 대상이다. 지문을 로그에 남기고 받아들인다.
+    // 바뀌면 로그에서 바로 보인다 — 조용히 넘어가지 않게 하는 것이 요점이다.
+    DLogW(DLCatAuth, @"cert host=%s:%u cn=%s issuer=%s fp=%s flags=0x%x",
+          host ?: "-", port, common_name ?: "-", issuer ?: "-", fingerprint ?: "-",
+          (unsigned)flags);
+    return 2;   // 2 = 이번 연결과 이후 모두 수락
+}
+
+static BOOL rd_authenticate(freerdp *instance, char **username, char **password,
+                            char **domain) {
+    // 자격증명은 이미 settings 에 넣었다. 여기서 되물으면 접속이 막힌다.
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)instance->context)->owner);
+    [self_ _setState:RDSessionAuthenticating detail:@"NLA"];
+    return TRUE;
+}
+
+// ---------------------------------------------------------------- 설정
+
+- (BOOL)_preConnect {
+    rdpSettings *s = _instance->context->settings;
+    RDHost *h = _host;
+
+    freerdp_settings_set_string(s, FreeRDP_ServerHostname, h.hostname.UTF8String);
+    freerdp_settings_set_uint32(s, FreeRDP_ServerPort, h.effectivePort);
+    if (h.username.length) {
+        freerdp_settings_set_string(s, FreeRDP_Username, h.username.UTF8String);
+    }
+    if (h.domain.length) {
+        freerdp_settings_set_string(s, FreeRDP_Domain, h.domain.UTF8String);
+    }
+    NSString *pw = [h loadPassword];
+    if (pw.length) {
+        freerdp_settings_set_string(s, FreeRDP_Password, pw.UTF8String);
+    }
+    // 비밀번호는 길이만 남긴다. 값은 어디에도 남기지 않는다.
+    DLogI(DLCatAuth, @"credentials user=%@ domain=%@ pw_len=%lu",
+          h.username.length ? h.username : @"-", h.domain.length ? h.domain : @"-",
+          (unsigned long)pw.length);
+
+    CGSize sz = h.effectiveSize;
+    freerdp_settings_set_uint32(s, FreeRDP_DesktopWidth, (UINT32)sz.width);
+    freerdp_settings_set_uint32(s, FreeRDP_DesktopHeight, (UINT32)sz.height);
+    freerdp_settings_set_uint32(s, FreeRDP_ColorDepth, h.colorDepth ?: 32);
+
+    // 보안 계층. Auto 는 협상에 맡긴다.
+    switch (h.security) {
+    case RDSecurityNLA:
+        freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_TlsSecurity, FALSE);
+        freerdp_settings_set_bool(s, FreeRDP_RdpSecurity, FALSE);
+        freerdp_settings_set_bool(s, FreeRDP_NegotiateSecurityLayer, FALSE);
+        break;
+    case RDSecurityTLS:
+        freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, FALSE);
+        freerdp_settings_set_bool(s, FreeRDP_TlsSecurity, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_RdpSecurity, FALSE);
+        break;
+    case RDSecurityRDP:
+        freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, FALSE);
+        freerdp_settings_set_bool(s, FreeRDP_TlsSecurity, FALSE);
+        freerdp_settings_set_bool(s, FreeRDP_RdpSecurity, TRUE);
+        break;
+    case RDSecurityAuto:
+    default:
+        freerdp_settings_set_bool(s, FreeRDP_NegotiateSecurityLayer, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_TlsSecurity, TRUE);
+        freerdp_settings_set_bool(s, FreeRDP_RdpSecurity, FALSE);
+        break;
+    }
+    freerdp_settings_set_bool(s, FreeRDP_IgnoreCertificate, TRUE);
+
+    // 소프트웨어 GDI 로 받는다. 우리가 프레임버퍼를 직접 읽어 그린다.
+    freerdp_settings_set_bool(s, FreeRDP_SoftwareGdi, TRUE);
+
+    // 동적 채널(drdynvc) 과 GFX 파이프라인을 쓰지 않는다. 채널 애드인 로딩은
+    // libfreerdp-client 에 있는데 우리는 그것을 빌드하지 않는다(의존을 작게 유지).
+    // 끄면 서버가 구형 경로(서피스 명령 + RemoteFX/NSCodec/비트맵)로 내려주고,
+    // 그 경로는 gdi 가 그대로 처리한다.
+    freerdp_settings_set_bool(s, FreeRDP_SupportGraphicsPipeline, FALSE);
+    freerdp_settings_set_bool(s, FreeRDP_SupportDynamicChannels, FALSE);
+    freerdp_settings_set_bool(s, FreeRDP_SurfaceCommandsEnabled, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_RemoteFxCodec, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_NSCodec, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_FastPathOutput, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_FastPathInput, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_BitmapCacheEnabled, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_CompressionEnabled, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_RefreshRect, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_AutoReconnectionEnabled, TRUE);
+    freerdp_settings_set_uint32(s, FreeRDP_FrameAcknowledge, 2);
+
+    // 오디오·클립보드는 채널이 필요하다. 지금 범위 밖이다.
+    freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, FALSE);
+    freerdp_settings_set_bool(s, FreeRDP_RedirectClipboard, FALSE);
+
+    // TV 는 보통 유선이거나 가까운 와이파이다. LAN 프로파일로 둔다.
+    freerdp_settings_set_uint32(s, FreeRDP_ConnectionType, CONNECTION_TYPE_LAN);
+    if (h.disableWallpaper) freerdp_settings_set_bool(s, FreeRDP_DisableWallpaper, TRUE);
+    if (h.disableThemes)    freerdp_settings_set_bool(s, FreeRDP_DisableThemes, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_DisableFullWindowDrag, TRUE);
+
+    // 한국어 키보드(103/106). 한/영·한자 키가 제대로 가려면 여기가 맞아야 한다.
+    freerdp_settings_set_uint32(s, FreeRDP_KeyboardLayout, 0x00000412);
+    freerdp_settings_set_uint32(s, FreeRDP_KeyboardType, 8);
+    freerdp_settings_set_uint32(s, FreeRDP_KeyboardSubType, 3);
+    freerdp_settings_set_uint32(s, FreeRDP_KeyboardFunctionKey, 12);
+
+    DLogI(DLCatNetwork, @"preconnect %@:%u %.0fx%.0f depth=%u sec=%ld",
+          h.hostname, h.effectivePort, sz.width, sz.height, h.colorDepth,
+          (long)h.security);
+    return TRUE;
+}
+
+- (BOOL)_postConnect {
+    if (!gdi_init(_instance, PIXEL_FORMAT_BGRX32)) {
+        [self _failWith:@"GDI 초기화 실패" code:-1];
+        return FALSE;
+    }
+    rdpGdi *gdi = _instance->context->gdi;
+    [self _adoptGdi:gdi];
+
+    rdpUpdate *u = _instance->context->update;
+    u->BeginPaint = rd_begin_paint;
+    u->EndPaint = rd_end_paint;
+    u->DesktopResize = rd_desktop_resize;
+
+    DLogI(DLCatNetwork, @"postconnect gdi=%ux%u stride=%u",
+          gdi->width, gdi->height, gdi->stride);
+    [self _setState:RDSessionConnected detail:nil];
+    return TRUE;
+}
+
+- (void)_postDisconnect {
+    DLogI(DLCatNetwork, @"postdisconnect frames=%llu", _frames);
+    gdi_free(_instance);
+}
+
+- (BOOL)_desktopResize {
+    rdpGdi *gdi = _instance->context->gdi;
+    rdpSettings *s = _instance->context->settings;
+    UINT32 w = freerdp_settings_get_uint32(s, FreeRDP_DesktopWidth);
+    UINT32 h = freerdp_settings_get_uint32(s, FreeRDP_DesktopHeight);
+    DLogI(DLCatRender, @"desktop resize -> %ux%u", w, h);
+    if (!gdi_resize(gdi, w, h)) {
+        DLogE(DLCatRender, @"gdi", -1, @"resize 실패");
+        return FALSE;
+    }
+    [self _adoptGdi:gdi];
+    return TRUE;
+}
+
+- (void)_adoptGdi:(rdpGdi *)gdi {
+    pthread_mutex_lock(&_fblock);
+    size_t need = (size_t)gdi->stride * gdi->height;
+    if (need != _fbBytes) {
+        free(_fb);
+        _fb = malloc(need);
+        _fbBytes = need;
+    }
+    if (_fb) memset(_fb, 0, _fbBytes);
+    _fbW = gdi->width;
+    _fbH = gdi->height;
+    _fbStride = gdi->stride;
+    pthread_mutex_unlock(&_fblock);
+
+    CGSize sz = CGSizeMake(gdi->width, gdi->height);
+    _remoteSize = sz;
+}
+
+// ---------------------------------------------------------------- 프레임
+
+- (void)_endPaint {
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - _lastFrameAt < kMinFrameInterval) {
+        _framesDropped++;
+        return;
+    }
+    _lastFrameAt = now;
+
+    rdpGdi *gdi = _instance->context->gdi;
+    if (!gdi || !gdi->primary_buffer || !_fb) return;
+
+    pthread_mutex_lock(&_fblock);
+    size_t n = (size_t)gdi->stride * gdi->height;
+    if (n > _fbBytes) n = _fbBytes;
+    memcpy(_fb, gdi->primary_buffer, n);
+    uint32_t w = _fbW, h = _fbH, stride = _fbStride;
+    pthread_mutex_unlock(&_fblock);
+
+    _frames++;
+
+    // CGImage 는 여기서 만든다. 메인 스레드는 레이어에 걸기만 한다.
+    CGDataProviderRef prov =
+        CGDataProviderCreateWithData(NULL, _fb, (size_t)stride * h, NULL);
+    if (!prov) return;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGImageRef img = CGImageCreate(w, h, 8, 32, stride, cs,
+                                   kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+                                   prov, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(prov);
+    if (!img) return;
+
+    CGSize sz = CGSizeMake(w, h);
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s = ws;
+        if (s) [s.delegate session:s didProduceFrame:img size:sz];
+        CGImageRelease(img);
+    });
+}
+
+// ---------------------------------------------------------------- 루프
+
+- (void)_run {
+    @autoreleasepool {
+        // traceId 는 connect() 에서 이미 발급했다.
+
+        _instance = freerdp_new();
+        if (!_instance) { [self _failWith:@"freerdp_new 실패" code:-1]; goto done; }
+
+        _instance->ContextSize = sizeof(RDContext);
+        _instance->PreConnect = rd_pre_connect;
+        _instance->PostConnect = rd_post_connect;
+        _instance->PostDisconnect = rd_post_disconnect;
+        _instance->Authenticate = rd_authenticate;
+        _instance->VerifyCertificateEx = rd_verify_cert;
+
+        if (!freerdp_context_new(_instance)) {
+            [self _failWith:@"컨텍스트 생성 실패" code:-2];
+            goto done;
+        }
+        _ctx = (RDContext *)_instance->context;
+        _ctx->owner = (__bridge void *)self;
+
+        if (!freerdp_connect(_instance)) {
+            _lastError = freerdp_get_last_error(_instance->context);
+            const char *es = freerdp_get_last_error_string(_lastError);
+            NSString *msg = [self _humanError:_lastError raw:es];
+            [self _failWith:msg code:(NSInteger)_lastError];
+            goto cleanup;
+        }
+
+        DLogI(DLCatNetwork, @"connected — entering event loop");
+
+        while (!_stop) {
+            @autoreleasepool {
+                [self _drainQueue];
+
+                HANDLE handles[64];
+                DWORD n = freerdp_get_event_handles(_instance->context, handles, 64);
+                if (n == 0) {
+                    DLogE(DLCatNetwork, @"rdp", -3, @"이벤트 핸들을 얻지 못했다");
+                    break;
+                }
+                DWORD rc = WaitForMultipleObjects(n, handles, FALSE, 10);
+                if (rc == WAIT_FAILED) {
+                    DLogE(DLCatNetwork, @"rdp", -4, @"WaitForMultipleObjects 실패");
+                    break;
+                }
+                if (!freerdp_check_event_handles(_instance->context)) {
+                    if (freerdp_shall_disconnect_context(_instance->context)) break;
+                    _lastError = freerdp_get_last_error(_instance->context);
+                    if (_lastError != 0) {
+                        DLogE(DLCatNetwork, @"rdp", (NSInteger)_lastError,
+                              @"check_event_handles 실패 %s",
+                              freerdp_get_last_error_string(_lastError));
+                        break;
+                    }
+                }
+                if (freerdp_shall_disconnect_context(_instance->context)) break;
+            }
+        }
+
+        DLogI(DLCatNetwork, @"event loop end stop=%d frames=%llu drop=%llu",
+              (int)_stop, _frames, _framesDropped);
+        freerdp_disconnect(_instance);
+        [self _setState:RDSessionDisconnected detail:nil];
+
+cleanup:
+        freerdp_context_free(_instance);
+        freerdp_free(_instance);
+        _instance = NULL;
+        _ctx = NULL;
+done:
+        [DiagLog logSessionSummary:@{
+            @"frames": @(_frames), @"drop": @(_framesDropped),
+            @"ptr": @(_ptrEvents), @"key": @(_keyEvents),
+            @"wheel": @(_wheelEvents), @"err": @(_lastError),
+        }];
+        _thread = nil;
+    }
+}
+
+- (NSString *)_humanError:(uint32_t)code raw:(const char *)raw {
+    // 원인별로 다음 수가 다르다. 사용자가 읽고 바로 조치할 수 있게 번역한다.
+    switch (code) {
+    case 0x00020006: // ERRCONNECT_LOGON_FAILURE
+        return @"계정 또는 비밀번호가 맞지 않습니다";
+    case 0x00020009: // ERRCONNECT_ACCOUNT_DISABLED
+        return @"계정이 비활성화되어 있습니다";
+    case 0x0002000D: // ERRCONNECT_PASSWORD_EXPIRED
+        return @"비밀번호가 만료되었습니다";
+    case 0x00020005: // ERRCONNECT_AUTHENTICATION_FAILED
+        return @"인증에 실패했습니다 (NLA). 사용자 이름을 도메인\\계정 형태로 넣어 보십시오";
+    case 0x00020014: // ERRCONNECT_CONNECT_FAILED
+        return @"접속하지 못했습니다. IP·포트와 PC 의 원격 데스크톱 허용을 확인하십시오";
+    case 0x0002000C:
+        return @"서버가 연결을 거부했습니다";
+    default: break;
+    }
+    return [NSString stringWithFormat:@"접속 실패 (0x%08x %s)", code, raw ?: "-"];
+}
+
+- (void)_drainQueue {
+    pthread_mutex_lock(&_qlock);
+    NSArray *items = [_queue copy];
+    [_queue removeAllObjects];
+    pthread_mutex_unlock(&_qlock);
+    for (dispatch_block_t b in items) b();
+}
+
+- (void)_enqueue:(dispatch_block_t)block {
+    if (_state != RDSessionConnected) return;
+    pthread_mutex_lock(&_qlock);
+    // 입력이 밀리면 최신 것만 남긴다. 커서가 과거를 따라가면 더 나쁘다.
+    if (_queue.count > 256) [_queue removeObjectsInRange:NSMakeRange(0, 128)];
+    [_queue addObject:[block copy]];
+    pthread_mutex_unlock(&_qlock);
+}
+
+// ---------------------------------------------------------------- 입력
+
+static UINT16 rd_ptr_flags(RDButtonMask changedDown, RDButtonMask mask) {
+    UINT16 f = 0;
+    if (mask & RDButtonLeft)   f |= PTR_FLAGS_BUTTON1;
+    if (mask & RDButtonRight)  f |= PTR_FLAGS_BUTTON2;
+    if (mask & RDButtonMiddle) f |= PTR_FLAGS_BUTTON3;
+    return f;
+}
+
+- (void)inputPointerMovedTo:(CGPoint)p buttons:(RDButtonMask)buttons {
+    _ptrEvents++;
+    UINT16 x = (UINT16)MAX(0, MIN(p.x, _remoteSize.width - 1));
+    UINT16 y = (UINT16)MAX(0, MIN(p.y, _remoteSize.height - 1));
+    __weak typeof(self) ws = self;
+    [self _enqueue:^{
+        __strong typeof(ws) s = ws;
+        if (!s || !s->_instance) return;
+        freerdp_input_send_mouse_event(s->_instance->context->input, PTR_FLAGS_MOVE, x, y);
+    }];
+}
+
+- (void)inputPointerButtons:(RDButtonMask)buttons at:(CGPoint)p {
+    _ptrEvents++;
+    UINT16 x = (UINT16)MAX(0, MIN(p.x, _remoteSize.width - 1));
+    UINT16 y = (UINT16)MAX(0, MIN(p.y, _remoteSize.height - 1));
+    static RDButtonMask prev = RDButtonNone;
+    RDButtonMask down = buttons & ~prev;
+    RDButtonMask up = prev & ~buttons;
+    prev = buttons;
+
+    __weak typeof(self) ws = self;
+    [self _enqueue:^{
+        __strong typeof(ws) s = ws;
+        if (!s || !s->_instance) return;
+        rdpInput *in = s->_instance->context->input;
+        if (down) freerdp_input_send_mouse_event(in, (UINT16)(rd_ptr_flags(down, down) | PTR_FLAGS_DOWN), x, y);
+        if (up)   freerdp_input_send_mouse_event(in, rd_ptr_flags(up, up), x, y);
+    }];
+}
+
+- (void)inputWheel:(NSInteger)delta at:(CGPoint)p {
+    _wheelEvents++;
+    __weak typeof(self) ws = self;
+    [self _enqueue:^{
+        __strong typeof(ws) s = ws;
+        if (!s || !s->_instance) return;
+        // RDP 의 휠은 하위 9비트가 회전량이고 음수는 별도 비트로 표시한다.
+        NSInteger d = delta;
+        while (d != 0) {
+            NSInteger step = (d > 0) ? MIN(d, 3) : MAX(d, -3);
+            UINT16 flags = PTR_FLAGS_WHEEL;
+            UINT16 amount = (UINT16)(labs((long)step) * 120);
+            if (amount > 0xFF) amount = 0xFF;
+            if (step < 0) flags |= PTR_FLAGS_WHEEL_NEGATIVE | (UINT16)((~amount + 1) & 0xFF);
+            else flags |= amount & 0xFF;
+            freerdp_input_send_mouse_event(s->_instance->context->input, flags, 0, 0);
+            d -= step;
+        }
+    }];
+}
+
+- (void)inputKeyHIDUsage:(uint16_t)usage down:(BOOL)down {
+    uint16_t sc = rd_scancode_for_hid_usage(usage);
+    if (sc == 0) {
+        DLogD(DLCatInput, @"unmapped hid usage 0x%02x", usage);
+        return;
+    }
+    _keyEvents++;
+    UINT16 flags = down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE;
+    if (sc & RDKEY_EXTENDED) flags |= KBD_FLAGS_EXTENDED;
+    UINT8 code = (UINT8)(sc & 0xFF);
+
+    __weak typeof(self) ws = self;
+    [self _enqueue:^{
+        __strong typeof(ws) s = ws;
+        if (!s || !s->_instance) return;
+        freerdp_input_send_keyboard_event(s->_instance->context->input, flags, code);
+    }];
+}
+
+@end
