@@ -114,13 +114,18 @@ done
 echo "  include dirs:"
 echo "$INC_LIST" | tr ';' '\n' | sed 's/^/    /'
 # 생성 헤더를 하나도 못 찾았으면 링크는 돼도 컴파일에서 깨진다. 여기서 끊는다.
-echo "$INC_LIST" | tr ';' '\n' | while read -r d; do
-  [ -f "$d/freerdp/settings_keys.h" ] && echo FOUND_KEYS
-done | grep -q FOUND_KEYS || {
+# (파이프 안의 while 은 서브셸이라 set -e 에 걸려 첫 실패에서 통째로 끝난다. 쓰지 않는다.)
+KEYS_FOUND=0
+OLD_IFS="$IFS"; IFS=';'
+for d in $INC_LIST; do
+  if [ -f "$d/freerdp/settings_keys.h" ]; then KEYS_FOUND=1; fi
+done
+IFS="$OLD_IFS"
+if [ "$KEYS_FOUND" != 1 ]; then
   echo "freerdp/settings_keys.h 를 찾지 못했다 — 생성 헤더 경로를 못 잡았다"
   find "$WORK/build-libs" -name 'settings_keys.h' 2>/dev/null | head -5
   exit 1
-}
+fi
 
 # ------------------------------------------------------------- 4. 앱 빌드
 say "4. 앱 빌드"
