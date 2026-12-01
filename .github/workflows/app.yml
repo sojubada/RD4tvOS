@@ -51,7 +51,7 @@ jobs:
           echo "선택: $X"
           sudo xcode-select -s "$X"
           xcodebuild -version
-          echo "appletvos SDK: $(xcrun --sdk appletvos --show-sdk-version 2>/dev/null || echo '?')'
+          xcrun --sdk appletvos --show-sdk-version || true
 
       - name: Build RD4tvOS
         id: build
