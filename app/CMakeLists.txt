@@ -64,8 +64,11 @@ find_library(FW_SECURITY Security REQUIRED)
 find_library(FW_CF CoreFoundation REQUIRED)
 find_library(FW_CG CoreGraphics REQUIRED)
 find_library(FW_QUARTZ QuartzCore REQUIRED)
+# FreeRDP 의 H.264 모듈(h264_videotoolbox.m)이 쓰는 프레임워크들.
+# CoreVideo 를 빠뜨리면 CVPixelBuffer* 가 통째로 미해결 심볼로 남는다.
 find_library(FW_VIDEOTOOLBOX VideoToolbox)
 find_library(FW_COREMEDIA CoreMedia)
+find_library(FW_COREVIDEO CoreVideo)
 
 target_link_libraries(rd4tvos PRIVATE
   ${FREERDP_LIBRARY}
@@ -88,6 +91,9 @@ if(FW_VIDEOTOOLBOX)
 endif()
 if(FW_COREMEDIA)
   target_link_libraries(rd4tvos PRIVATE ${FW_COREMEDIA})
+endif()
+if(FW_COREVIDEO)
+  target_link_libraries(rd4tvos PRIVATE ${FW_COREVIDEO})
 endif()
 
 set_target_properties(rd4tvos PROPERTIES
