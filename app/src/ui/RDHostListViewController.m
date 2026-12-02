@@ -4,6 +4,7 @@
 #import "RDContactCell.h"
 #import "RDSonarView.h"
 #import "DiagViewController.h"
+#import "RDSettingsViewController.h"
 #import "RDHost.h"
 #import "RDTheme.h"
 #import "DiagLog.h"
@@ -84,8 +85,9 @@ forCellWithReuseIdentifier:RDContactCell.reuseId];
     [self.view addSubview:_hereLabel];
 
     _add = [self _button:@"새 연결"  action:@selector(_add)];
+    UIButton *settings = [self _button:@"설정" action:@selector(_settings)];
     UIButton *diag = [self _button:@"진단" action:@selector(_diag)];
-    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[_add, diag]];
+    UIStackView *bar = [[UIStackView alloc] initWithArrangedSubviews:@[_add, settings, diag]];
     bar.axis = UILayoutConstraintAxisHorizontal;
     bar.spacing = 32;
     bar.translatesAutoresizingMaskIntoConstraints = NO;
@@ -177,6 +179,10 @@ forCellWithReuseIdentifier:RDContactCell.reuseId];
 - (void)_add {
     RDHostEditViewController *vc = [[RDHostEditViewController alloc] initWithHost:nil];
     [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)_settings {
+    [self presentViewController:[RDSettingsViewController new] animated:YES completion:nil];
 }
 
 - (void)_diag {

@@ -20,7 +20,8 @@ enum { MSG_SET_PIXEL_FORMAT = 0, MSG_SET_ENCODINGS = 2, MSG_FB_UPDATE_REQ = 3,
        MSG_KEY_EVENT = 4, MSG_POINTER_EVENT = 5 };
 enum { SRV_FB_UPDATE = 0, SRV_COLOURMAP = 1, SRV_BELL = 2, SRV_CUT_TEXT = 3 };
 
-enum { ENC_RAW = 0, ENC_COPYRECT = 1, ENC_ZLIB = 6, ENC_DESKTOP_SIZE = -223 };
+enum { ENC_RAW = 0, ENC_COPYRECT = 1, ENC_ZLIB = 6,
+       ENC_CURSOR = -239, ENC_DESKTOP_SIZE = -223 };
 
 enum { SEC_NONE = 1, SEC_VNC = 2, SEC_ARD = 30 };
 
@@ -59,6 +60,7 @@ static const NSTimeInterval kMinFrameInterval = 1.0 / 30.0;
     NSString *_serverName;
     NSInteger _lastErrno;
     NSString *_detail;
+    uint64_t  _cursorChanges;
 }
 
 @synthesize delegate;
@@ -452,7 +454,8 @@ static void wr32(uint8_t *p, uint32_t v) {
     spf[16] = 0;      // blue-shift
     if (![self _writeFully:spf len:sizeof(spf)]) { [self _failWith:@"픽셀 형식 전송 실패"]; return NO; }
 
-    const int32_t encodings[] = { ENC_ZLIB, ENC_COPYRECT, ENC_RAW, ENC_DESKTOP_SIZE };
+    const int32_t encodings[] = { ENC_ZLIB, ENC_COPYRECT, ENC_RAW,
+                                  ENC_CURSOR, ENC_DESKTOP_SIZE };
     const int n = (int)(sizeof(encodings) / sizeof(encodings[0]));
     uint8_t se[4 + 4 * 8];
     memset(se, 0, sizeof(se));
@@ -606,6 +609,9 @@ static void wr32(uint8_t *p, uint32_t v) {
         case ENC_ZLIB:
             if (![self _readRectZlib:x y:y w:w h:h]) return NO;
             break;
+        case ENC_CURSOR:
+            if (![self _readCursor:x y:y w:w h:h]) return NO;
+            break;
         case ENC_DESKTOP_SIZE:
             [self _resizeTo:w height:h];
             // 크기가 바뀌면 전체를 다시 받아야 한다.
@@ -618,6 +624,81 @@ static void wr32(uint8_t *p, uint32_t v) {
     }
     [self _publishFrame];
     return YES;
+}
+
+/// Cursor 의사 인코딩(-239). 사각형의 x,y 가 핫스팟이고 w,h 가 크기다.
+/// 자료는 색상 픽셀 w*h*4 뒤에 1비트 마스크 ((w+7)/8)*h 가 붙는다.
+- (BOOL)_readCursor:(uint32_t)hx y:(uint32_t)hy w:(uint32_t)w h:(uint32_t)h {
+    if (w == 0 || h == 0) {
+        // 크기가 0 이면 숨기라는 뜻이다.
+        [self _deliverCursorKind:RDCursorKindHidden image:NULL hotspot:CGPointZero];
+        return YES;
+    }
+    if (w > 512 || h > 512) return NO;
+
+    size_t pixBytes = (size_t)w * h * 4;
+    size_t maskBytes = (size_t)((w + 7) / 8) * h;
+    uint8_t *pix = malloc(pixBytes);
+    uint8_t *mask = malloc(maskBytes);
+    BOOL ok = pix && mask && [self _readFully:pix len:pixBytes] &&
+              [self _readFully:mask len:maskBytes];
+    if (!ok) { free(pix); free(mask); return NO; }
+
+    // 서버가 보낸 픽셀은 우리가 요청한 BGRX 다. 마스크로 알파를 채운다.
+    // 알파가 0 인 자리는 RGB 도 0 으로 둔다 — premultiplied 로 그리기 때문이다.
+    uint8_t *rgba = malloc(pixBytes);
+    if (!rgba) { free(pix); free(mask); return NO; }
+    for (uint32_t row = 0; row < h; row++) {
+        const uint8_t *mrow = mask + (size_t)row * ((w + 7) / 8);
+        for (uint32_t col = 0; col < w; col++) {
+            size_t i = ((size_t)row * w + col) * 4;
+            BOOL on = (mrow[col / 8] & (0x80 >> (col % 8))) != 0;
+            if (on) {
+                rgba[i + 0] = pix[i + 0];
+                rgba[i + 1] = pix[i + 1];
+                rgba[i + 2] = pix[i + 2];
+                rgba[i + 3] = 0xFF;
+            } else {
+                rgba[i + 0] = rgba[i + 1] = rgba[i + 2] = rgba[i + 3] = 0;
+            }
+        }
+    }
+    free(pix);
+    free(mask);
+
+    CFDataRef data = CFDataCreate(NULL, rgba, (CFIndex)pixBytes);
+    free(rgba);
+    if (!data) return YES;
+    CGDataProviderRef prov = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!prov) return YES;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGImageRef img = CGImageCreate(w, h, 8, 32, (size_t)w * 4, cs,
+                                   kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+                                   prov, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(prov);
+    if (!img) return YES;
+
+    [self _deliverCursorKind:RDCursorKindImage image:img
+                     hotspot:CGPointMake(hx, hy)];
+    CGImageRelease(img);
+    return YES;
+}
+
+- (void)_deliverCursorKind:(RDCursorKind)kind image:(CGImageRef)img
+                   hotspot:(CGPoint)hs {
+    _cursorChanges++;
+    DLogI(DLCatRender, @"cursor shape kind=%ld size=%zux%zu hotspot=%.0f,%.0f",
+          (long)kind, img ? CGImageGetWidth(img) : 0,
+          img ? CGImageGetHeight(img) : 0, hs.x, hs.y);
+    CGImageRef retained = img ? CGImageRetain(img) : NULL;
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s = ws;
+        if (s) [s.delegate session:s didChangeCursorKind:kind image:retained hotspot:hs];
+        if (retained) CGImageRelease(retained);
+    });
 }
 
 - (void)_publishFrame {

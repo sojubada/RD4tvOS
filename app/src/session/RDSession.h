@@ -19,6 +19,13 @@ typedef NS_ENUM(NSInteger, RDSessionState) {
     RDSessionFailed,
 };
 
+/// 커서 모양. 원격이 알려 준다.
+typedef NS_ENUM(NSInteger, RDCursorKind) {
+    RDCursorKindDefault = 0,  // 아직 못 받았거나 원격이 기본값을 쓰라고 함 → 로컬 화살표
+    RDCursorKindHidden,       // 원격이 숨김(전체화면 영상·게임)
+    RDCursorKindImage,        // 원격이 보낸 모양
+};
+
 @protocol RDSession;
 
 @protocol RDSessionDelegate <NSObject>
@@ -26,6 +33,10 @@ typedef NS_ENUM(NSInteger, RDSessionState) {
 /// 새 프레임. 호출자는 image 를 레이어에 바로 걸 수 있다(이미 retain 된 상태로 온다).
 - (void)session:(id<RDSession>)s didProduceFrame:(CGImageRef)image size:(CGSize)size;
 - (void)session:(id<RDSession>)s didFailWithMessage:(NSString *)message code:(NSInteger)code;
+/// 커서 모양이 바뀌었다. image 는 kind 가 Image 일 때만 유효하며 이미 retain 된 상태로 온다.
+/// hotspot 은 image 픽셀 기준 좌표다 — 그림의 왼쪽 위가 아니라 이 점이 클릭 지점이다.
+- (void)session:(id<RDSession>)s didChangeCursorKind:(RDCursorKind)kind
+          image:(nullable CGImageRef)image hotspot:(CGPoint)hotspot;
 @end
 
 @protocol RDSession <NSObject, RDInputSink>

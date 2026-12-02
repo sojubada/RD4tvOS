@@ -37,6 +37,7 @@ add_executable(rd4tvos MACOSX_BUNDLE
   src/NtlmSelfTest.c
 
   src/model/RDHost.m
+  src/model/RDSettings.m
 
   src/input/RDInputRouter.m
   src/input/RDX1Mouse.m
@@ -53,6 +54,7 @@ add_executable(rd4tvos MACOSX_BUNDLE
   src/ui/RDContactCell.m
   src/ui/RDHostListViewController.m
   src/ui/RDHostEditViewController.m
+  src/ui/RDSettingsViewController.m
   src/ui/RDSessionViewController.m
 )
 

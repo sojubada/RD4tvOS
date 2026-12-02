@@ -8,6 +8,7 @@
 #import "RDX1Mouse.h"
 #import "RDKeyboard.h"
 #import "RDGamepad.h"
+#import "RDSettingsViewController.h"
 #import "DiagLog.h"
 
 @interface RDSessionViewController () <RDSessionDelegate, RDInputRouterDelegate>
@@ -22,7 +23,11 @@
     RDGamepad       *_gamepad;
 
     CALayer         *_screen;      // 원격 프레임
-    CALayer         *_cursor;      // 우리가 그리는 포인터
+    CALayer         *_cursor;      // 포인터. 원격 모양을 받으면 그것으로 바뀐다
+    CALayer         *_defaultCursor;
+    RDCursorKind     _cursorKind;
+    CGSize           _cursorPixelSize;   // 원격 픽셀 기준 크기
+    CGPoint          _cursorHotspot;     // 원격 픽셀 기준
     UIView          *_overlay;     // 상태 표시
     UILabel         *_statusLabel;
     UILabel         *_inputLabel;
@@ -47,7 +52,9 @@
     _screen.frame = self.view.bounds;
     [self.view.layer addSublayer:_screen];
 
-    _cursor = [self _makeCursorLayer];
+    _defaultCursor = [self _makeCursorLayer];
+    _cursor = _defaultCursor;
+    _cursorKind = RDCursorKindDefault;
     [self.view.layer addSublayer:_cursor];
 
     [self _buildOverlay];
@@ -169,6 +176,10 @@
 
 // ---------------------------------------------------------------- 커서
 
+// 원격이 보낸 커서는 원격 픽셀 크기 그대로면 3m 거리에서 너무 작다.
+// 비례 확대만 한다 — 핫스팟은 anchorPoint 로 비율로 주므로 클릭 지점은 정확히 유지된다.
+static const CGFloat kRemoteCursorZoom = 1.6;
+
 - (CALayer *)_makeCursorLayer {
     // 처음엔 36x56 으로 그렸는데 실사용에서 너무 크고 하얬다. 데스크톱 커서보다는
     // 커야 하지만(3m 거리) 화면을 가려서는 안 된다. 테두리를 또렷하게 해서
@@ -196,8 +207,54 @@
     l.shadowRadius = 3;
     l.shadowOffset = CGSizeMake(0.5, 1.5);
     l.bounds = CGRectMake(0, 0, w + 8, h + 8);
+    // 이 화살표는 경로의 (0,0) 이 뾰족한 끝이다. 그 점이 클릭 지점이므로
+    // anchorPoint 를 (0,0) 으로 둔다. 그림의 왼쪽 위를 쓰는 것과 우연히 같지만
+    // 이유가 다르다 — 원격 모양에서는 핫스팟을 따로 받아 쓴다.
     l.anchorPoint = CGPointZero;
     return l;
+}
+
+- (void)session:(id<RDSession>)s didChangeCursorKind:(RDCursorKind)kind
+          image:(CGImageRef)image hotspot:(CGPoint)hotspot {
+    _cursorKind = kind;
+
+    if (kind == RDCursorKindHidden) {
+        _cursor.hidden = YES;
+        return;
+    }
+    if (kind == RDCursorKindDefault || !image) {
+        if (_cursor != _defaultCursor) {
+            [_cursor removeFromSuperlayer];
+            _cursor = _defaultCursor;
+            [self.view.layer addSublayer:_cursor];
+        }
+        _cursor.hidden = NO;
+        _cursorPixelSize = CGSizeZero;
+        [self _placeCursor:_router.cursor];
+        return;
+    }
+
+    // 원격 모양. 새 레이어로 갈아 끼운다.
+    CGFloat w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    if (w < 1 || h < 1) return;
+    CALayer *l = [CALayer layer];
+    l.contents = (__bridge id)image;
+    l.magnificationFilter = kCAFilterNearest;   // 커서는 또렷한 편이 낫다
+    l.bounds = CGRectMake(0, 0, w, h);
+    // 핫스팟을 비율로 준다. 레이어를 키워도 클릭 지점이 따라 움직이지 않는다.
+    l.anchorPoint = CGPointMake(w > 0 ? hotspot.x / w : 0,
+                                h > 0 ? hotspot.y / h : 0);
+    l.shadowColor = UIColor.blackColor.CGColor;
+    l.shadowOpacity = 0.35;
+    l.shadowRadius = 3;
+    l.shadowOffset = CGSizeMake(0.5, 1.5);
+
+    [_cursor removeFromSuperlayer];
+    _cursor = l;
+    [self.view.layer addSublayer:_cursor];
+    _cursorPixelSize = CGSizeMake(w, h);
+    _cursorHotspot = hotspot;
+    [self _placeCursor:_router.cursor];
 }
 
 /// 원격 좌표를 화면 좌표로 옮긴다. _screen 은 aspect-fit 이므로 레터박스를 감안한다.
@@ -211,6 +268,12 @@
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
+    if (_cursorPixelSize.width > 0) {
+        // 원격 픽셀 크기를 화면 배율에 맞추고, 너무 작아지지 않게 조금 키운다.
+        CGFloat z = scale * kRemoteCursorZoom;
+        _cursor.bounds = CGRectMake(0, 0, _cursorPixelSize.width * z,
+                                    _cursorPixelSize.height * z);
+    }
     _cursor.position = CGPointMake(ox + remote.x * scale, oy + remote.y * scale);
     [CATransaction commit];
 }
@@ -299,6 +362,13 @@
     [a addAction:[UIAlertAction actionWithTitle:@"끝내기"
                                           style:UIAlertActionStyleDestructive
                                         handler:^(UIAlertAction *_) { [self _close]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"마우스 설정"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *_) {
+        RDSettingsViewController *vc = [RDSettingsViewController new];
+        [vc attachRouter:self->_router mouse:self->_mouse];
+        [self presentViewController:vc animated:YES completion:nil];
+    }]];
     [a addAction:[UIAlertAction actionWithTitle:@"계속"
                                           style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:a animated:YES completion:nil];

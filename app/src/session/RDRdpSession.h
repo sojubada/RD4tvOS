@@ -16,6 +16,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)isPrivateHost:(NSString *)host;
 /// 채널이 붙거나 떨어질 때 C 콜백이 부른다.
 - (void)noteChannel:(NSString *)name up:(BOOL)up;
+/// 커서 모양 콜백이 부른다.
+- (void)deliverCursorKind:(RDCursorKind)kind image:(nullable CGImageRef)image
+                  hotspot:(CGPoint)hotspot;
 @end
 
 NS_ASSUME_NONNULL_END

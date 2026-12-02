@@ -14,6 +14,7 @@
 #import <freerdp/channels/channels.h>
 #import <freerdp/channels/rdpgfx.h>
 #import <freerdp/gdi/gfx.h>
+#import <freerdp/graphics.h>
 #import <winpr/synch.h>
 
 #import <pthread.h>
@@ -29,6 +30,12 @@ typedef struct {
     rdpContext _p;
     void      *owner;          // __bridge RDRdpSession
 } RDContext;
+
+// 커서 하나. FreeRDP 가 rdpPointer 를 size 만큼 잡아 주므로 뒤에 우리 필드를 붙인다.
+typedef struct {
+    rdpPointer  p;
+    CGImageRef  img;
+} RDPointerEx;
 
 @interface RDRdpSession ()
 @property (nonatomic) RDSessionState state;
@@ -62,6 +69,9 @@ typedef struct {
     NSString *_traceId;
     NSString *_detail;
     NSMutableSet<NSString *> *_channels;   // 지금 올라와 있는 채널
+    RDCursorKind _cursorKind;
+    CGImageRef   _cursorImage;             // 소유하지 않는다. rdpPointer 가 들고 있다
+    uint64_t     _cursorChanges;
 }
 
 @synthesize delegate;
@@ -100,6 +110,24 @@ typedef struct {
             @"채널 %@  오류 0x%08x",
             [self _stateName], _remoteSize.width, _remoteSize.height,
             _frames, _framesDropped, _ptrEvents, _keyEvents, ch, _lastError];
+}
+
+- (void)deliverCursorKind:(RDCursorKind)kind image:(CGImageRef)image
+                  hotspot:(CGPoint)hotspot {
+    if (kind == _cursorKind && image == _cursorImage) return;
+    _cursorKind = kind;
+    _cursorImage = image;
+    _cursorChanges++;
+    DLogI(DLCatRender, @"cursor shape kind=%ld size=%zux%zu hotspot=%.0f,%.0f",
+          (long)kind, image ? CGImageGetWidth(image) : 0,
+          image ? CGImageGetHeight(image) : 0, hotspot.x, hotspot.y);
+    CGImageRef retained = image ? CGImageRetain(image) : NULL;
+    __weak typeof(self) ws = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(ws) s = ws;
+        if (s) [s.delegate session:s didChangeCursorKind:kind image:retained hotspot:hotspot];
+        if (retained) CGImageRelease(retained);
+    });
 }
 
 - (void)noteChannel:(NSString *)name up:(BOOL)up {
@@ -190,6 +218,83 @@ static void rd_channel_disconnected(void *ctx, const ChannelDisconnectedEventArg
         gdi_graphics_pipeline_uninit(context->gdi, (RdpgfxClientContext *)e->pInterface);
     }
     [self_ noteChannel:[NSString stringWithUTF8String:e->name] up:NO];
+}
+
+// 커서 모양. 원격이 보낸 그림과 핫스팟을 그대로 쓴다.
+// 그림의 왼쪽 위를 클릭 지점으로 쓰면 아이콘을 정확히 누르지 못한다.
+static BOOL rd_pointer_new(rdpContext *context, rdpPointer *pointer) {
+    RDPointerEx *ex = (RDPointerEx *)pointer;
+    ex->img = NULL;
+    if (pointer->width == 0 || pointer->height == 0) return TRUE;
+    if (pointer->width > 512 || pointer->height > 512) return TRUE;
+
+    size_t stride = (size_t)pointer->width * 4;
+    size_t bytes = stride * pointer->height;
+    BYTE *buf = calloc(1, bytes);
+    if (!buf) return FALSE;
+
+    // AND/XOR 마스크를 알파가 있는 BGRA 로 펼친다. FreeRDP 가 1bpp·색상 커서,
+    // 반전 픽셀까지 처리해 준다 — 직접 풀면 반전 커서에서 틀린다.
+    if (!freerdp_image_copy_from_pointer_data(
+            buf, PIXEL_FORMAT_BGRA32, (UINT32)stride, 0, 0,
+            pointer->width, pointer->height,
+            pointer->xorMaskData, pointer->lengthXorMask,
+            pointer->andMaskData, pointer->lengthAndMask,
+            pointer->xorBpp, &context->gdi->palette)) {
+        free(buf);
+        return TRUE;   // 모양만 못 쓰는 것이다. 세션을 끊지 않는다.
+    }
+
+    CFDataRef data = CFDataCreate(NULL, buf, (CFIndex)bytes);
+    free(buf);
+    if (!data) return TRUE;
+    CGDataProviderRef prov = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (!prov) return TRUE;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    ex->img = CGImageCreate(pointer->width, pointer->height, 8, 32, stride, cs,
+                            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,
+                            prov, NULL, false, kCGRenderingIntentDefault);
+    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(prov);
+    return TRUE;
+}
+
+static void rd_pointer_free(rdpContext *context, rdpPointer *pointer) {
+    (void)context;
+    RDPointerEx *ex = (RDPointerEx *)pointer;
+    if (ex->img) { CGImageRelease(ex->img); ex->img = NULL; }
+}
+
+static BOOL rd_pointer_set(rdpContext *context, rdpPointer *pointer) {
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)context)->owner);
+    RDPointerEx *ex = (RDPointerEx *)pointer;
+    if (!ex->img) {
+        [self_ deliverCursorKind:RDCursorKindDefault image:NULL hotspot:CGPointZero];
+        return TRUE;
+    }
+    [self_ deliverCursorKind:RDCursorKindImage image:ex->img
+                     hotspot:CGPointMake(pointer->xPos, pointer->yPos)];
+    return TRUE;
+}
+
+static BOOL rd_pointer_set_null(rdpContext *context) {
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)context)->owner);
+    [self_ deliverCursorKind:RDCursorKindHidden image:NULL hotspot:CGPointZero];
+    return TRUE;
+}
+
+static BOOL rd_pointer_set_default(rdpContext *context) {
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)context)->owner);
+    [self_ deliverCursorKind:RDCursorKindDefault image:NULL hotspot:CGPointZero];
+    return TRUE;
+}
+
+static BOOL rd_pointer_set_position(rdpContext *context, UINT32 x, UINT32 y) {
+    // 서버가 커서를 옮기라고 하는 경우(창 열림 등). 지금은 따르지 않는다 —
+    // 로컬 커서가 주인이고, 따라가면 사용자가 움직이던 손과 어긋난다.
+    (void)context; (void)x; (void)y;
+    return TRUE;
 }
 
 static BOOL rd_post_connect(freerdp *instance) {
@@ -391,6 +496,18 @@ static BOOL rd_authenticate_ex(freerdp *instance, char **username, char **passwo
     }
     rdpGdi *gdi = _instance->context->gdi;
     [self _adoptGdi:gdi];
+
+    // 커서 모양 콜백 등록. gdi_init 뒤라야 graphics·palette 가 준비돼 있다.
+    rdpPointer proto;
+    memset(&proto, 0, sizeof(proto));
+    proto.size = sizeof(RDPointerEx);
+    proto.New = rd_pointer_new;
+    proto.Free = rd_pointer_free;
+    proto.Set = rd_pointer_set;
+    proto.SetNull = rd_pointer_set_null;
+    proto.SetDefault = rd_pointer_set_default;
+    proto.SetPosition = rd_pointer_set_position;
+    graphics_register_pointer(_instance->context->graphics, &proto);
 
     rdpUpdate *u = _instance->context->update;
     u->BeginPaint = rd_begin_paint;
@@ -682,17 +799,21 @@ static UINT16 rd_ptr_flags(RDButtonMask changedDown, RDButtonMask mask) {
     [self _enqueue:^{
         __strong typeof(ws) s = ws;
         if (!s || !s->_instance) return;
-        // RDP 의 휠은 하위 9비트가 회전량이고 음수는 별도 비트로 표시한다.
-        NSInteger d = delta;
-        while (d != 0) {
-            NSInteger step = (d > 0) ? MIN(d, 3) : MAX(d, -3);
+        // RDP 의 휠 회전량은 하위 9비트에 들어가고 한 노치가 120 이다.
+        // 음수는 PTR_FLAGS_WHEEL_NEGATIVE 와 함께 2의 보수를 9비트로 담는다.
+        // 노치를 그대로 보낸다 — 부드럽게 굴리는 것은 원격 OS 가 한다.
+        NSInteger notches = delta;
+        while (notches != 0) {
+            NSInteger step = (notches > 0) ? 1 : -1;
             UINT16 flags = PTR_FLAGS_WHEEL;
-            UINT16 amount = (UINT16)(labs((long)step) * 120);
-            if (amount > 0xFF) amount = 0xFF;
-            if (step < 0) flags |= PTR_FLAGS_WHEEL_NEGATIVE | (UINT16)((~amount + 1) & 0xFF);
-            else flags |= amount & 0xFF;
+            if (step < 0) {
+                flags |= PTR_FLAGS_WHEEL_NEGATIVE;
+                flags |= (UINT16)((-120) & WheelRotationMask);
+            } else {
+                flags |= (UINT16)(120 & WheelRotationMask);
+            }
             freerdp_input_send_mouse_event(s->_instance->context->input, flags, 0, 0);
-            d -= step;
+            notches -= step;
         }
     }];
 }
