@@ -24,6 +24,8 @@ enum { ENC_RAW = 0, ENC_COPYRECT = 1, ENC_ZLIB = 6, ENC_DESKTOP_SIZE = -223 };
 
 enum { SEC_NONE = 1, SEC_VNC = 2, SEC_ARD = 30 };
 
+// RFB 는 하드웨어 디코딩이 없다(Raw/zlib 는 CPU). 30 을 유지한다 —
+// 올려 봐야 디코딩이 못 따라오고 메인 스레드만 더 먹는다.
 static const NSTimeInterval kMinFrameInterval = 1.0 / 30.0;
 
 @interface RDVncSession ()

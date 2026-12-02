@@ -18,8 +18,12 @@
 
 #import <pthread.h>
 
-// 프레임 전달 주기 상한. 60fps 로 올리면 CGImage 생성이 메인 스레드를 먹는다.
-static const NSTimeInterval kMinFrameInterval = 1.0 / 30.0;
+// 프레임 전달 주기 상한.
+// 30fps 로 잡아 뒀던 것은 소프트웨어 디코딩을 전제한 값이다. GFX + H.264 를 켜면
+// 디코딩이 VideoToolbox(A15 하드웨어)로 가므로 메인 스레드가 하는 일은
+// CGImage 를 레이어에 거는 것뿐이다. 60 으로 올린다.
+// 윈도우 쪽도 DWMFRAMEINTERVAL=15 를 넣어야 60 이 나온다 — 서버 기본 상한이 30 이다.
+static const NSTimeInterval kMinFrameInterval = 1.0 / 60.0;
 
 typedef struct {
     rdpContext _p;
@@ -41,6 +45,9 @@ typedef struct {
 
     pthread_mutex_t  _qlock;
     NSMutableArray<dispatch_block_t> *_queue;
+    // 입력이 들어오면 이벤트 루프를 즉시 깨운다. 없으면 대기 시간만큼(최대 10ms)
+    // 커서가 늦게 움직인다 — 마우스에서는 그 차이가 바로 느껴진다.
+    HANDLE           _inputEvent;
 
     // 프레임 버퍼 — 세션 스레드가 채우고 메인 스레드가 읽는다
     pthread_mutex_t  _fblock;
@@ -66,6 +73,7 @@ typedef struct {
         _channels = [NSMutableSet set];
         pthread_mutex_init(&_qlock, NULL);
         pthread_mutex_init(&_fblock, NULL);
+        _inputEvent = CreateEvent(NULL, FALSE, FALSE, NULL);   // auto-reset
         _remoteSize = host.effectiveSize;
         _state = RDSessionIdle;
     }
@@ -76,6 +84,7 @@ typedef struct {
     [self disconnect];
     pthread_mutex_destroy(&_qlock);
     pthread_mutex_destroy(&_fblock);
+    if (_inputEvent) CloseHandle(_inputEvent);
     if (_fb) free(_fb);
 }
 
@@ -517,12 +526,15 @@ static BOOL rd_authenticate_ex(freerdp *instance, char **username, char **passwo
                 [self _drainQueue];
 
                 HANDLE handles[64];
-                DWORD n = freerdp_get_event_handles(_instance->context, handles, 64);
+                DWORD n = freerdp_get_event_handles(_instance->context, handles, 63);
                 if (n == 0) {
                     DLogE(DLCatNetwork, @"rdp", -3, @"이벤트 핸들을 얻지 못했다");
                     break;
                 }
-                DWORD rc = WaitForMultipleObjects(n, handles, FALSE, 10);
+                // 입력 이벤트를 같이 기다린다. 입력이 들어오면 대기가 바로 끝나
+                // 다음 바퀴에서 전송된다. 폴링 간격만큼 기다리지 않는다.
+                if (_inputEvent) handles[n++] = _inputEvent;
+                DWORD rc = WaitForMultipleObjects(n, handles, FALSE, 20);
                 if (rc == WAIT_FAILED) {
                     DLogE(DLCatNetwork, @"rdp", -4, @"WaitForMultipleObjects 실패");
                     break;
@@ -620,6 +632,7 @@ done:
     if (_queue.count > 256) [_queue removeObjectsInRange:NSMakeRange(0, 128)];
     [_queue addObject:[block copy]];
     pthread_mutex_unlock(&_qlock);
+    if (_inputEvent) SetEvent(_inputEvent);
 }
 
 // ---------------------------------------------------------------- 입력
