@@ -206,9 +206,9 @@ static int16_t sx12(uint16_t v) {
     if (central.state == CBManagerStatePoweredOn) {
         [self _scanIfPossible];
     } else {
-        __weak typeof(self) ws = self;
+        RDInputRouter *r = _router;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [ws->_router noteSource:RDInputSourceX1 available:NO name:nil];
+            [r noteSource:RDInputSourceX1 available:NO name:nil];
         });
     }
 }
@@ -243,9 +243,9 @@ didDisconnectPeripheral:(CBPeripheral *)peripheral error:(NSError *)error {
     DLogW(DLCatInput, @"x1 끊김 err=%@ xy=%llu btn=%llu",
           error.localizedDescription ?: @"-", _xyN, _btnN);
     _xyChar = _btnChar = _protoChar = nil;
-    __weak typeof(self) ws = self;
+    RDInputRouter *r = _router;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [ws->_router noteSource:RDInputSourceX1 available:NO name:nil];
+        [r noteSource:RDInputSourceX1 available:NO name:nil];
     });
     // 재스캔하지 않고 같은 장치에 연결을 걸어 둔다. 재스캔보다 빨리 붙는다.
     if (_wantScan && peripheral) {
@@ -322,9 +322,9 @@ didUpdateValueForDescriptor:(CBDescriptor *)descriptor error:(NSError *)error {
     }
     if (_xyChar) {
         NSString *nm = peripheral.name ?: @"X1 Mouse";
-        __weak typeof(self) ws = self;
+        RDInputRouter *r = _router;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [ws->_router noteSource:RDInputSourceX1 available:YES name:nm];
+            [r noteSource:RDInputSourceX1 available:YES name:nm];
         });
     }
 }
