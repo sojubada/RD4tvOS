@@ -71,12 +71,13 @@ if [ ! -f "$PREFIX/lib/libwinpr3.a" ]; then
     -DDEPLOYMENT_TARGET="$DEPLOY_TARGET" -DENABLE_BITCODE=OFF -DENABLE_ARC=ON \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
     -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
-    -DWITH_CLIENT=OFF -DWITH_CLIENT_COMMON=OFF -DWITH_CLIENT_SDL=OFF \
     -DWITH_SERVER=OFF -DWITH_SAMPLE=OFF -DWITH_PROXY=OFF -DWITH_SHADOW=OFF \
+    -DWITH_CLIENT=ON -DWITH_CLIENT_COMMON=ON -DWITH_CLIENT_CHANNELS=ON \
+    -DWITH_CLIENT_SDL=OFF -DWITH_CLIENT_MAC=OFF -DWITH_CLIENT_WINDOWS=OFF \
     -DBUILTIN_CHANNELS=ON -DWITH_WINPR_TOOLS=OFF -DWITH_MANPAGES=OFF \
     -DWITH_KRB5=OFF -DWITH_PKCS11=OFF -DWITH_PCSC=OFF \
     -DWITH_X11=OFF -DWITH_WAYLAND=OFF -DWITH_CUPS=OFF \
-    -DWITH_ALSA=OFF -DWITH_PULSE=OFF -DWITH_OSS=OFF \
+    -DWITH_ALSA=OFF -DWITH_PULSE=OFF -DWITH_OSS=OFF -DWITH_IOSAUDIO=ON \
     -DWITH_FFMPEG=OFF -DWITH_SWSCALE=OFF -DWITH_CAIRO=OFF \
     -DWITH_OPENH264=OFF -DWITH_LIBSYSTEMD=OFF -DWITH_SOXR=OFF \
     -DWITH_JSON_DISABLED=ON -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
@@ -92,11 +93,17 @@ fi
 # 설치 경로 구조를 추측하지 않고 찾아낸다
 WINPR_LIB="$(find "$PREFIX" "$WORK/build-libs" -name 'libwinpr3.a' 2>/dev/null | head -1)"
 FREERDP_LIB="$(find "$PREFIX" "$WORK/build-libs" -name 'libfreerdp3.a' 2>/dev/null | head -1)"
+# 채널(소리 rdpsnd, GFX 파이프라인)은 libfreerdp-client 에 들어 있다.
+FREERDP_CLIENT_LIB="$(find "$PREFIX" "$WORK/build-libs" -name 'libfreerdp-client3.a' 2>/dev/null | head -1)"
 [ -n "$WINPR_LIB" ]   || { echo "libwinpr3.a 를 찾지 못했다"; tail -30 "$OUT/libs-build.log"; exit 1; }
 [ -n "$FREERDP_LIB" ] || { echo "libfreerdp3.a 를 찾지 못했다"; tail -30 "$OUT/libs-build.log"; exit 1; }
+[ -n "$FREERDP_CLIENT_LIB" ] || {
+  echo "libfreerdp-client3.a 를 찾지 못했다 — 소리와 GFX 가속을 쓸 수 없다"
+  tail -30 "$OUT/libs-build.log"; exit 1; }
 echo "  winpr   = $WINPR_LIB"
 echo "  freerdp = $FREERDP_LIB"
-for f in "$WINPR_LIB" "$FREERDP_LIB"; do
+echo "  client  = $FREERDP_CLIENT_LIB"
+for f in "$WINPR_LIB" "$FREERDP_LIB" "$FREERDP_CLIENT_LIB"; do
   p="$(otool -lv "$f" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f&&/platform/{print $2; exit}')"
   echo "  $(basename "$f") platform=$p"
   [ "$p" = "TVOS" ] || { echo "$(basename "$f") 가 tvOS 가 아니다 ($p) — 중단"; exit 1; }
@@ -136,6 +143,7 @@ cmake -S "$ROOT" -B "$WORK/build-app" -G Xcode \
   -DFREERDP_INCLUDE_DIRS="$INC_LIST" \
   -DWINPR_LIBRARY="$WINPR_LIB" \
   -DFREERDP_LIBRARY="$FREERDP_LIB" \
+  -DFREERDP_CLIENT_LIBRARY="$FREERDP_CLIENT_LIB" \
   -DOPENSSL_ROOT="$OPENSSL_ROOT" \
   -DAPP_VERSION="$APP_VERSION" \
   -DAPP_BUILD="${GITHUB_RUN_NUMBER:-1}" \

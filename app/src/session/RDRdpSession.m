@@ -9,6 +9,11 @@
 #import <freerdp/settings.h>
 #import <freerdp/update.h>
 #import <freerdp/codec/color.h>
+#import <freerdp/client/channels.h>
+#import <freerdp/client/cmdline.h>
+#import <freerdp/channels/channels.h>
+#import <freerdp/channels/rdpgfx.h>
+#import <freerdp/gdi/gfx.h>
 #import <winpr/synch.h>
 
 #import <pthread.h>
@@ -49,6 +54,7 @@ typedef struct {
     uint32_t _lastError;
     NSString *_traceId;
     NSString *_detail;
+    NSMutableSet<NSString *> *_channels;   // 지금 올라와 있는 채널
 }
 
 @synthesize delegate;
@@ -57,6 +63,7 @@ typedef struct {
     if ((self = [super init])) {
         _host = [host copy];
         _queue = [NSMutableArray array];
+        _channels = [NSMutableSet set];
         pthread_mutex_init(&_qlock, NULL);
         pthread_mutex_init(&_fblock, NULL);
         _remoteSize = host.effectiveSize;
@@ -75,10 +82,23 @@ typedef struct {
 - (NSString *)protocolName { return @"RDP"; }
 
 - (NSString *)statusLine {
+    NSString *ch = _channels.count
+        ? [[_channels.allObjects sortedArrayUsingSelector:@selector(compare:)]
+           componentsJoinedByString:@","]
+        : @"없음";
     return [NSString stringWithFormat:
-            @"%@ %.0fx%.0f  프레임 %llu(드롭 %llu)  포인터 %llu  키 %llu  오류 0x%08x",
+            @"%@ %.0fx%.0f  프레임 %llu(드롭 %llu)  포인터 %llu  키 %llu  "
+            @"채널 %@  오류 0x%08x",
             [self _stateName], _remoteSize.width, _remoteSize.height,
-            _frames, _framesDropped, _ptrEvents, _keyEvents, _lastError];
+            _frames, _framesDropped, _ptrEvents, _keyEvents, ch, _lastError];
+}
+
+- (void)noteChannel:(NSString *)name up:(BOOL)up {
+    if (!name) return;
+    @synchronized (_channels) {
+        if (up) [_channels addObject:name]; else [_channels removeObject:name];
+    }
+    DLogI(DLCatNetwork, @"channel %@ %@", name, up ? @"연결" : @"해제");
 }
 
 - (NSString *)_stateName {
@@ -139,6 +159,28 @@ typedef struct {
 static BOOL rd_pre_connect(freerdp *instance) {
     RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)instance->context)->owner);
     return [self_ _preConnect];
+}
+
+// GFX 파이프라인은 채널이 붙는 시점에 gdi 와 연결해야 한다. 이 연결을 빠뜨리면
+// 채널은 올라오지만 프레임이 화면에 그려지지 않는다(까만 화면).
+static void rd_channel_connected(void *ctx, const ChannelConnectedEventArgs *e) {
+    rdpContext *context = (rdpContext *)ctx;
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)context)->owner);
+    if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0) {
+        gdi_graphics_pipeline_init(context->gdi, (RdpgfxClientContext *)e->pInterface);
+        [self_ noteChannel:@"rdpgfx" up:YES];
+    } else {
+        [self_ noteChannel:[NSString stringWithUTF8String:e->name] up:YES];
+    }
+}
+
+static void rd_channel_disconnected(void *ctx, const ChannelDisconnectedEventArgs *e) {
+    rdpContext *context = (rdpContext *)ctx;
+    RDRdpSession *self_ = (__bridge RDRdpSession *)(((RDContext *)context)->owner);
+    if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0) {
+        gdi_graphics_pipeline_uninit(context->gdi, (RdpgfxClientContext *)e->pInterface);
+    }
+    [self_ noteChannel:[NSString stringWithUTF8String:e->name] up:NO];
 }
 
 static BOOL rd_post_connect(freerdp *instance) {
@@ -258,12 +300,23 @@ static BOOL rd_authenticate_ex(freerdp *instance, char **username, char **passwo
     // 소프트웨어 GDI 로 받는다. 우리가 프레임버퍼를 직접 읽어 그린다.
     freerdp_settings_set_bool(s, FreeRDP_SoftwareGdi, TRUE);
 
-    // 동적 채널(drdynvc) 과 GFX 파이프라인을 쓰지 않는다. 채널 애드인 로딩은
-    // libfreerdp-client 에 있는데 우리는 그것을 빌드하지 않는다(의존을 작게 유지).
-    // 끄면 서버가 구형 경로(서피스 명령 + RemoteFX/NSCodec/비트맵)로 내려주고,
-    // 그 경로는 gdi 가 그대로 처리한다.
-    freerdp_settings_set_bool(s, FreeRDP_SupportGraphicsPipeline, FALSE);
-    freerdp_settings_set_bool(s, FreeRDP_SupportDynamicChannels, FALSE);
+    // GFX 파이프라인(rdpgfx)과 동적 채널을 켠다.
+    //
+    // 처음에는 둘 다 꺼 뒀다. 채널 애드인 로딩이 libfreerdp-client 에 있는데 의존을
+    // 작게 유지하려고 그것을 빌드하지 않았기 때문이다. 그 대가가 컸다 —
+    //   · 소리가 아예 막혔다(rdpsnd 가 채널이다)
+    //   · VideoToolbox H.264 디코더가 컴파일돼 있는데도 쓰이지 않았다.
+    //     H.264 는 GFX 파이프라인으로만 내려온다. 즉 하드웨어 가속이 놀고 있었다.
+    // 그래서 client 를 빌드하는 쪽으로 판단을 뒤집었다.
+    freerdp_settings_set_bool(s, FreeRDP_SupportGraphicsPipeline, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_SupportDynamicChannels, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_GfxH264, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_GfxAVC444, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_GfxAVC444v2, TRUE);
+    freerdp_settings_set_bool(s, FreeRDP_GfxProgressive, TRUE);
+    // 애플TV 는 메모리가 넉넉하다(2GB 상한). 작은 캐시로 줄일 이유가 없다.
+    freerdp_settings_set_bool(s, FreeRDP_GfxSmallCache, FALSE);
+    freerdp_settings_set_bool(s, FreeRDP_GfxThinClient, FALSE);
     freerdp_settings_set_bool(s, FreeRDP_SurfaceCommandsEnabled, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_RemoteFxCodec, TRUE);
     freerdp_settings_set_bool(s, FreeRDP_NSCodec, TRUE);
@@ -275,8 +328,13 @@ static BOOL rd_authenticate_ex(freerdp *instance, char **username, char **passwo
     freerdp_settings_set_bool(s, FreeRDP_AutoReconnectionEnabled, TRUE);
     freerdp_settings_set_uint32(s, FreeRDP_FrameAcknowledge, 2);
 
-    // 오디오·클립보드는 채널이 필요하다. 지금 범위 밖이다.
-    freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, FALSE);
+    // 소리. rdpsnd 채널 + iOS 오디오 백엔드(AudioQueue)로 TV 스피커에서 난다.
+    freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, h.audio);
+    // 녹음은 하지 않는다 — 애플TV 에 마이크가 없다.
+    freerdp_settings_set_bool(s, FreeRDP_AudioCapture, FALSE);
+    // 서버(PC) 스피커로도 같이 내보낼지. 기본은 아니다 — TV 에서만 들리게 한다.
+    freerdp_settings_set_bool(s, FreeRDP_RemoteConsoleAudio, FALSE);
+    // 클립보드는 아직 범위 밖이다.
     freerdp_settings_set_bool(s, FreeRDP_RedirectClipboard, FALSE);
 
     // 연결 프로파일은 주소를 보고 가른다. 같은 네트워크면 LAN, 포트 포워딩이나 DDNS 로
@@ -304,9 +362,16 @@ static BOOL rd_authenticate_ex(freerdp *instance, char **username, char **passwo
     freerdp_settings_set_uint32(s, FreeRDP_KeyboardSubType, 3);
     freerdp_settings_set_uint32(s, FreeRDP_KeyboardFunctionKey, 12);
 
-    DLogI(DLCatNetwork, @"preconnect %@:%u %.0fx%.0f depth=%u sec=%ld",
+    // 설정을 다 넣은 뒤에 부른다. 이 함수가 설정을 보고 어떤 채널을 올릴지 정한다.
+    if (!freerdp_client_load_addins(_instance->context->channels, s)) {
+        DLogE(DLCatNetwork, @"freerdp", -10, @"채널 로드 실패 — 소리·가속이 빠진다");
+        // 치명적이지 않다. 화면은 구형 경로로 계속 간다.
+    }
+
+    DLogI(DLCatNetwork,
+          @"preconnect %@:%u %.0fx%.0f depth=%u sec=%ld gfx=1 h264=1 audio=%d",
           h.hostname, h.effectivePort, sz.width, sz.height, h.colorDepth,
-          (long)h.security);
+          (long)h.security, (int)h.audio);
     return TRUE;
 }
 
@@ -431,6 +496,11 @@ static BOOL rd_authenticate_ex(freerdp *instance, char **username, char **passwo
         }
         _ctx = (RDContext *)_instance->context;
         _ctx->owner = (__bridge void *)self;
+
+        PubSub_SubscribeChannelConnected(_instance->context->pubSub,
+                                         rd_channel_connected);
+        PubSub_SubscribeChannelDisconnected(_instance->context->pubSub,
+                                            rd_channel_disconnected);
 
         if (!freerdp_connect(_instance)) {
             _lastError = freerdp_get_last_error(_instance->context);

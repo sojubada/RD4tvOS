@@ -9,11 +9,13 @@ project(rd4tvos OBJC C)
 set(FREERDP_INCLUDE_DIRS "" CACHE STRING "freerdp/winpr 헤더 디렉터리들 (;로 구분)")
 set(WINPR_LIBRARY   "" CACHE FILEPATH "libwinpr3.a")
 set(FREERDP_LIBRARY "" CACHE FILEPATH "libfreerdp3.a")
+set(FREERDP_CLIENT_LIBRARY "" CACHE FILEPATH "libfreerdp-client3.a — 소리·GFX 채널")
 set(OPENSSL_ROOT    "" CACHE PATH     "tvOS OpenSSL prefix")
 set(APP_VERSION "1.0.0" CACHE STRING "표시 버전")
 set(APP_BUILD   "1"     CACHE STRING "빌드 번호")
 
-foreach(v FREERDP_INCLUDE_DIRS WINPR_LIBRARY FREERDP_LIBRARY OPENSSL_ROOT)
+foreach(v FREERDP_INCLUDE_DIRS WINPR_LIBRARY FREERDP_LIBRARY FREERDP_CLIENT_LIBRARY
+          OPENSSL_ROOT)
   if(NOT ${v})
     message(FATAL_ERROR "${v} 를 지정해야 한다. app/build.sh 를 쓰면 자동으로 채워진다.")
   endif()
@@ -72,7 +74,11 @@ find_library(FW_VIDEOTOOLBOX VideoToolbox)
 find_library(FW_COREMEDIA CoreMedia)
 find_library(FW_COREVIDEO CoreVideo)
 
+find_library(FW_AUDIOTOOLBOX AudioToolbox REQUIRED)
+
 target_link_libraries(rd4tvos PRIVATE
+  # 순서가 중요하다. client 가 freerdp 의 심볼을 쓴다.
+  ${FREERDP_CLIENT_LIBRARY}
   ${FREERDP_LIBRARY}
   ${WINPR_LIBRARY}
   ${OPENSSL_ROOT}/lib/libssl.a
@@ -87,6 +93,7 @@ target_link_libraries(rd4tvos PRIVATE
   ${FW_CF}
   ${FW_CG}
   ${FW_QUARTZ}
+  ${FW_AUDIOTOOLBOX}
 )
 if(FW_VIDEOTOOLBOX)
   target_link_libraries(rd4tvos PRIVATE ${FW_VIDEOTOOLBOX})

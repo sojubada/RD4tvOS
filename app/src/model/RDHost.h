@@ -32,6 +32,7 @@ typedef NS_ENUM(NSInteger, RDSecurity) {
 @property (nonatomic) uint32_t width;              // 0 이면 1920
 @property (nonatomic) uint32_t height;             // 0 이면 1080
 @property (nonatomic) uint32_t colorDepth;         // 16 / 32
+@property (nonatomic) BOOL audio;              // 원격 소리를 TV 스피커로
 @property (nonatomic) BOOL disableWallpaper;
 @property (nonatomic) BOOL disableThemes;
 

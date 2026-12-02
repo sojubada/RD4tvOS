@@ -10,7 +10,7 @@
     RDHost *_host;
     BOOL _isNew;
     UITextField *_name, *_hostname, *_port, *_user, *_domain, *_pass;
-    UISegmentedControl *_proto, *_security, *_res;
+    UISegmentedControl *_proto, *_security, *_res, *_audio;
     UILabel *_hint;
 }
 
@@ -84,6 +84,9 @@
     _res = [[UISegmentedControl alloc] initWithItems:@[@"1280×720", @"1920×1080", @"2560×1440"]];
     _res.selectedSegmentIndex = (_host.width >= 2560) ? 2 : (_host.width >= 1920 ? 1 : 0);
 
+    _audio = [[UISegmentedControl alloc] initWithItems:@[@"켬", @"끔"]];
+    _audio.selectedSegmentIndex = _host.audio ? 0 : 1;
+
     _hint = [UILabel new];
     _hint.numberOfLines = 0;
     _hint.font = RDTheme.captionFont;
@@ -119,6 +122,7 @@
         [self _row:@"비밀번호" control:_pass],
         [self _row:@"보안" control:_security],
         [self _row:@"해상도" control:_res],
+        [self _row:@"소리" control:_audio],
         _hint,
         buttons,
     ]];
@@ -168,6 +172,7 @@
     case 2: _host.width = 2560; _host.height = 1440; break;
     default: _host.width = 1920; _host.height = 1080; break;
     }
+    _host.audio = (_audio.selectedSegmentIndex == 0);
     [_host savePassword:_pass.text];
     [RDHostStore upsert:_host];
     DLogI(DLCatUI, @"host 저장 %@ %@:%u proto=%ld",

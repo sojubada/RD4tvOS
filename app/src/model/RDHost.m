@@ -21,6 +21,7 @@ static NSString *const kKeychainService = @"com.sojubada.rd4tvos.credentials";
     h.width = 1920;
     h.height = 1080;
     h.colorDepth = 32;
+    h.audio = YES;
     h.disableWallpaper = YES;
     h.disableThemes = NO;
     return h;
@@ -58,6 +59,7 @@ static NSString *const kKeychainService = @"com.sojubada.rd4tvos.credentials";
         @"width": @(_width),
         @"height": @(_height),
         @"colorDepth": @(_colorDepth),
+        @"audio": @(_audio),
         @"disableWallpaper": @(_disableWallpaper),
         @"disableThemes": @(_disableThemes),
     };
@@ -76,6 +78,8 @@ static NSString *const kKeychainService = @"com.sojubada.rd4tvos.credentials";
     h.width = [d[@"width"] unsignedIntValue] ?: 1920;
     h.height = [d[@"height"] unsignedIntValue] ?: 1080;
     h.colorDepth = [d[@"colorDepth"] unsignedIntValue] ?: 32;
+    // 기존에 저장된 연결에는 audio 키가 없다. 그때는 켠 것으로 본다.
+    h.audio = d[@"audio"] ? [d[@"audio"] boolValue] : YES;
     h.disableWallpaper = [d[@"disableWallpaper"] boolValue];
     h.disableThemes = [d[@"disableThemes"] boolValue];
     return h;
