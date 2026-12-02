@@ -8,7 +8,6 @@
 // 속도는 기기마다 체감이 크게 다르다. 1679 는 1800 DPI 라 1.0 이면 너무 빠르다.
 // 기본 0.4 는 Moonlight 의 나눗수 2.5 와 같은 값이다.
 @implementation RDSettingsViewController {
-    UISlider *_speed;
     UILabel  *_speedValue;
     UISegmentedControl *_enabled, *_accel;
     UILabel  *_status;
@@ -26,18 +25,21 @@
     title.font = RDTheme.titleFont;
     title.textColor = RDTheme.text;
 
-    _speed = [UISlider new];
-    _speed.minimumValue = 0.1;
-    _speed.maximumValue = 2.0;
-    _speed.value = RDSettings.shared.mouseSpeed;
-    _speed.minimumTrackTintColor = RDTheme.signal;
-    [_speed addTarget:self action:@selector(_speedChanged)
-     forControlEvents:UIControlEventValueChanged];
-
+    // tvOS 에는 UISlider 가 없다. 리모컨으로는 연속 조절이 어차피 어려우니
+    // 0.1 단위 − / 값 / + 가 더 맞다. 포커스가 버튼에 머물러 연타도 쉽다.
     _speedValue = [UILabel new];
     _speedValue.font = RDTheme.monoFont;
     _speedValue.textColor = RDTheme.signal;
-    [_speedValue.widthAnchor constraintEqualToConstant:120].active = YES;
+    _speedValue.textAlignment = NSTextAlignmentCenter;
+    [_speedValue.widthAnchor constraintEqualToConstant:140].active = YES;
+
+    UIButton *down = [self _stepButton:@"−" action:@selector(_speedDown)];
+    UIButton *up   = [self _stepButton:@"+" action:@selector(_speedUp)];
+    UIStackView *speedRow =
+        [[UIStackView alloc] initWithArrangedSubviews:@[down, _speedValue, up]];
+    speedRow.axis = UILayoutConstraintAxisHorizontal;
+    speedRow.spacing = 12;
+    speedRow.alignment = UIStackViewAlignmentCenter;
 
     _enabled = [[UISegmentedControl alloc] initWithItems:@[@"켬", @"끔"]];
     _enabled.selectedSegmentIndex = RDSettings.shared.mouseEnabled ? 0 : 1;
@@ -70,10 +72,10 @@
 
     UIStackView *form = [[UIStackView alloc] initWithArrangedSubviews:@[
         title,
-        [self _row:@"커서 속도" control:_speed trailing:_speedValue],
-        [self _row:@"마우스 사용" control:_enabled trailing:nil],
-        [self _row:@"가속" control:_accel trailing:nil],
-        [self _row:@"중계기" control:_status trailing:nil],
+        [self _row:@"커서 속도" control:speedRow],
+        [self _row:@"마우스 사용" control:_enabled],
+        [self _row:@"가속" control:_accel],
+        [self _row:@"중계기" control:_status],
         note,
         close,
     ]];
@@ -92,23 +94,29 @@
     [self _updateLabels];
 }
 
-- (UIView *)_row:(NSString *)label control:(UIView *)control
-        trailing:(UIView *)trailing {
+- (UIButton *)_stepButton:(NSString *)title action:(SEL)sel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    b.titleLabel.font = RDTheme.rowTitleFont;
+    [b addTarget:self action:sel forControlEvents:UIControlEventPrimaryActionTriggered];
+    [b.widthAnchor constraintEqualToConstant:90].active = YES;
+    return b;
+}
+
+- (UIView *)_row:(NSString *)label control:(UIView *)control {
     UILabel *l = [UILabel new];
     l.text = label;
     l.font = RDTheme.bodyFont;
     l.textColor = RDTheme.textDim;
     [l.widthAnchor constraintEqualToConstant:280].active = YES;
-    NSMutableArray *views = [NSMutableArray arrayWithObjects:l, control, nil];
-    if (trailing) [views addObject:trailing];
-    UIStackView *sv = [[UIStackView alloc] initWithArrangedSubviews:views];
+    UIStackView *sv = [[UIStackView alloc] initWithArrangedSubviews:@[l, control]];
     sv.axis = UILayoutConstraintAxisHorizontal;
     sv.spacing = 28;
     sv.alignment = UIStackViewAlignmentCenter;
     return sv;
 }
 
-/// 목록 화면이 넘겨 준다. 연결 상태를 그대로 보여 주기 위해서다.
+/// 세션에서 열 때 넘기면 연결 상태를 그대로 보여 준다.
 - (void)attachRouter:(RDInputRouter *)router mouse:(RDX1Mouse *)mouse {
     _router = router;
     _mouse = mouse;
@@ -133,20 +141,25 @@
                           : @"세션을 열면 연결 상태가 여기 표시됩니다";
 }
 
-- (void)_speedChanged {
-    // 0.1 단위로 맞춘다. 슬라이더는 연속이지만 값은 눈금에 떨어져야 읽기 쉽다.
-    CGFloat v = round(_speed.value * 10.0) / 10.0;
+- (void)_nudgeSpeed:(CGFloat)step {
+    // 0.1 단위. RDSettings 가 0.1~2.0 으로 잘라 주므로 여기서 또 자르지 않는다.
+    CGFloat v = round((RDSettings.shared.mouseSpeed + step) * 10.0) / 10.0;
     RDSettings.shared.mouseSpeed = v;
-    _speed.value = RDSettings.shared.mouseSpeed;
     [self _updateLabels];
+    DLogI(DLCatUI, @"settings speed=%.1f", (double)RDSettings.shared.mouseSpeed);
 }
+
+- (void)_speedDown { [self _nudgeSpeed:-0.1]; }
+- (void)_speedUp   { [self _nudgeSpeed:+0.1]; }
 
 - (void)_enabledChanged {
     RDSettings.shared.mouseEnabled = (_enabled.selectedSegmentIndex == 0);
+    DLogI(DLCatUI, @"settings mouseEnabled=%d", RDSettings.shared.mouseEnabled);
 }
 
 - (void)_accelChanged {
     RDSettings.shared.mouseAcceleration = (_accel.selectedSegmentIndex == 0);
+    DLogI(DLCatUI, @"settings accel=%d", RDSettings.shared.mouseAcceleration);
 }
 
 - (void)_close { [self dismissViewControllerAnimated:YES completion:nil]; }
