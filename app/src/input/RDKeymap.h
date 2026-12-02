@@ -17,6 +17,10 @@ extern "C" {
 #endif
 
 uint16_t rd_scancode_for_hid_usage(uint16_t usage);
+
+/// VNC(RFB) 는 스캔코드가 아니라 X11 keysym 을 쓴다. 0 이면 모르는 키.
+/// 맥에서는 Super(0xFFEB/0xFFEC)가 Command 로, Alt 가 Option 으로 들어간다.
+uint32_t rd_keysym_for_hid_usage(uint16_t usage);
 const char *rd_key_name_for_hid_usage(uint16_t usage);
 
 #ifdef __cplusplus

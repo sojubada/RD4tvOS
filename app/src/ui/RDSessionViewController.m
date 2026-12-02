@@ -3,6 +3,7 @@
 #import "RDTheme.h"
 #import "RDSession.h"
 #import "RDRdpSession.h"
+#import "RDVncSession.h"
 #import "RDInputRouter.h"
 #import "RDX1Mouse.h"
 #import "RDKeyboard.h"
@@ -62,13 +63,9 @@
     _gamepad = [[RDGamepad alloc] initWithRouter:_router];
 
     // 세션
-    if (_host.proto == RDProtocolRDP) {
-        _session = [[RDRdpSession alloc] initWithHost:_host];
-    } else {
-        // VNC 백엔드는 다음 단계다. 여기까지 오면 분명히 알려 준다.
-        [self _fatal:@"맥(VNC) 경로는 아직 들어가지 않았습니다"];
-        return;
-    }
+    _session = (_host.proto == RDProtocolRDP)
+        ? (id<RDSession>)[[RDRdpSession alloc] initWithHost:_host]
+        : (id<RDSession>)[[RDVncSession alloc] initWithHost:_host];
     _session.delegate = self;
     _router.sink = _session;
 

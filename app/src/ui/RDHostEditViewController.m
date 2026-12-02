@@ -91,9 +91,11 @@
     _hint.numberOfLines = 0;
     _hint.font = RDTheme.captionFont;
     _hint.textColor = RDTheme.textDim;
-    _hint.text = @"비밀번호는 이 애플TV 의 키체인에만 저장됩니다. "
-                  "같은 네트워크의 사설 IP 로 접속하는 것을 권합니다 — "
-                  "공유기 포트 포워딩으로 RDP 를 인터넷에 열어 두는 것은 위험합니다.";
+    _hint.text = @"비밀번호는 이 애플TV 의 키체인에만 저장됩니다.\n"
+                  "윈도우(RDP)는 기본 3389, 맥(VNC)은 5900 입니다. 포트를 비우면 기본값을 씁니다.\n"
+                  "맥은 시스템 설정 → 일반 → 공유 → 화면 공유를 켜 두어야 합니다. "
+                  "계정·비밀번호로 붙으면 ARD 인증, ‘컴퓨터 설정…’ 에서 VNC 암호를 정했으면 "
+                  "그 암호(8자까지)를 씁니다.";
 
     UIButton *save = [UIButton buttonWithType:UIButtonTypeSystem];
     [save setTitle:@"저장" forState:UIControlStateNormal];

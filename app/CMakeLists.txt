@@ -45,6 +45,8 @@ add_executable(rd4tvos MACOSX_BUNDLE
   src/input/RDKeymap.c
 
   src/session/RDRdpSession.m
+  src/session/RDVncSession.m
+  src/session/RDVncAuth.c
 
   src/ui/RDTheme.m
   src/ui/RDSonarView.m
