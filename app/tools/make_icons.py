@@ -15,6 +15,7 @@ tvOS 아이콘은 평면 이미지가 아니라 레이어드(패럴랙스) 구�
 import json
 import math
 import os
+import random
 import shutil
 
 from PIL import Image, ImageDraw, ImageFilter
@@ -164,6 +165,44 @@ def top_shelf(w, h, wide=False):
     return img.resize((w, h), Image.LANCZOS)
 
 
+def backdrop(w, h):
+    """연결 화면 배경.
+
+    원점이 아래 가운데에 있으므로 빛도 거기서 올라온다. 글자가 얹히는 위쪽은
+    어둡게 둬서 대비를 지킨다 — 배경이 예뻐도 읽히지 않으면 소용없다.
+    """
+    img = Image.new("RGB", (w, h), ABYSS)
+    d = ImageDraw.Draw(img)
+    ox, oy = w * 0.5, h * 1.02          # 화면 아래 바깥. 위로 퍼지는 빛이 된다.
+    maxr = math.hypot(w * 0.62, h * 1.15)
+    for i in range(96, 0, -1):
+        t = i / 96
+        r = maxr * t
+        f = (1.0 - t) ** 2.1
+        c = tuple(int(ABYSS[k] + (DEPTH[k] - ABYSS[k]) * f * 1.25) for k in range(3))
+        d.ellipse([ox - r, oy - r * 0.78, ox + r, oy + r * 0.78], fill=c)
+
+    # 아주 희미한 별. 화면이 비어 보이지 않게만 한다.
+    rnd = random.Random(20261202)
+    stars = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stars)
+    for _ in range(int(w * h / 26000)):
+        x = rnd.uniform(0, w)
+        y = rnd.uniform(0, h * 0.82)     # 아래쪽은 빛이 밝아 별이 묻힌다
+        a = rnd.randint(18, 70)
+        rr = rnd.choice([0.6, 0.6, 0.9, 1.3])
+        sd.ellipse([x - rr, y - rr, x + rr, y + rr], fill=(200, 226, 255, a))
+    img = Image.alpha_composite(img.convert("RGBA"),
+                                stars.filter(ImageFilter.GaussianBlur(0.4)))
+
+    # 원점 바로 위의 은은한 수평 띠. 지평선처럼 보여 '멀리' 라는 느낌을 준다.
+    band = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(band)
+    bd.ellipse([-w * 0.3, h * 0.80, w * 1.3, h * 1.30], fill=SIGNAL + (26,))
+    img = Image.alpha_composite(img, band.filter(ImageFilter.GaussianBlur(w / 36)))
+    return img.convert("RGB")
+
+
 # ---------------------------------------------------------------- 자산 카탈로그
 
 def write_json(path, obj):
@@ -234,6 +273,12 @@ def main():
     imageset(os.path.join(brand, "Top Shelf Image Wide.imageset"), [
         ("topwide_1x.png", "1x", top_shelf(2320, 720, wide=True)),
         ("topwide_2x.png", "2x", top_shelf(4640, 1440, wide=True)),
+    ])
+
+    # 연결 화면 배경
+    imageset(os.path.join(OUT, "Backdrop.imageset"), [
+        ("backdrop_1x.png", "1x", backdrop(1920, 1080)),
+        ("backdrop_2x.png", "2x", backdrop(3840, 2160)),
     ])
 
     n = sum(len(f) for _, _, f in os.walk(OUT))
