@@ -5,6 +5,7 @@
 #import "RDSonarView.h"
 #import "DiagViewController.h"
 #import "RDSettingsViewController.h"
+#import "RDShots.h"
 #import "RDHost.h"
 #import "RDTheme.h"
 #import "DiagLog.h"
@@ -240,6 +241,7 @@ forCellWithReuseIdentifier:RDContactCell.reuseId];
                                         handler:^(UIAlertAction *_) {
         DLogW(DLCatUI, @"host 삭제 %@", h.name);
         [RDHostStore remove:h];
+        [RDShots removeShotForHostUUID:h.uuid];
         [self _reload];
     }]];
     [a addAction:[UIAlertAction actionWithTitle:@"취소"

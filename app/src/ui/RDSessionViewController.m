@@ -9,6 +9,7 @@
 #import "RDKeyboard.h"
 #import "RDGamepad.h"
 #import "RDSettingsViewController.h"
+#import "RDShots.h"
 #import "DiagLog.h"
 
 @interface RDSessionViewController () <RDSessionDelegate, RDInputRouterDelegate>
@@ -374,7 +375,18 @@ static const CGFloat kRemoteCursorZoom = 1.6;
     [self presentViewController:a animated:YES completion:nil];
 }
 
+/// 세션에서 나올 때 마지막 원격 화면을 미리보기로 남긴다.
+/// _screen.contents 가 이미 그 CGImage 를 쥐고 있으므로 프레임을 따로 붙들어
+/// 둘 필요가 없다 — 매 프레임 retain 하면 그것만으로 메모리가 움직인다.
+- (void)_captureShot {
+    id contents = _screen.contents;
+    if (!contents) { DLogW(DLCatStorage, @"shot 없음 — 받은 프레임이 없다"); return; }
+    if (CFGetTypeID((CFTypeRef)contents) != CGImageGetTypeID()) return;
+    [RDShots saveShot:(__bridge CGImageRef)contents forHostUUID:_host.uuid];
+}
+
 - (void)_close {
+    [self _captureShot];
     [_statusTimer invalidate];
     _statusTimer = nil;
     [_session disconnect];

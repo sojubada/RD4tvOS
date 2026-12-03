@@ -38,6 +38,7 @@ add_executable(rd4tvos MACOSX_BUNDLE
 
   src/model/RDHost.m
   src/model/RDSettings.m
+  src/model/RDShots.m
 
   src/input/RDInputRouter.m
   src/input/RDX1Mouse.m
