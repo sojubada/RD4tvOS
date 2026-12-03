@@ -41,6 +41,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 조이스틱 축 값(-1..1). 매 프레임 호출된다. 0 이면 멈춘다.
 - (void)applyStickX:(CGFloat)x y:(CGFloat)y;
+/// 스틱/터치면 입력을 끊을 때 남은 값을 버린다. 안 버리면 커서가 계속 흐른다.
+- (void)clearStick;
 
 - (void)centerCursor;
 - (void)noteSource:(RDInputSource)source available:(BOOL)available

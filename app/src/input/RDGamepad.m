@@ -40,7 +40,7 @@
                 usingBlock:^(NSNotification *n) {
         __strong typeof(ws) s = ws;
         if (!s) return;
-        [s->_router applyStickX:0 y:0];
+        [s->_router clearStick];
         DLogW(DLCatInput, @"gamepad disconnected");
         [s->_router noteSource:RDInputSourceGamepad available:NO name:nil];
     }];
@@ -91,7 +91,9 @@
     GCMicroGamepad *m = c.microGamepad;
     if (m) {
         // 시리 리모컨. 터치면을 절대좌표가 아니라 방향 입력으로 쓴다.
-        m.reportsAbsoluteDpadValues = NO;
+        // 상대 모드는 손을 떼도 (0,0) 을 돌려주지 않아 마지막 값이 남는다.
+        // 절대 모드는 손을 떼면 중앙(0,0)으로 돌아오므로 흐름이 생기지 않는다.
+        m.reportsAbsoluteDpadValues = YES;
         m.dpad.valueChangedHandler =
             ^(GCControllerDirectionPad *pad, float x, float y) {
             __strong typeof(ws) s = ws;
@@ -123,6 +125,14 @@
     _connectObs = _disconnectObs = nil;
     [_router applyStickX:0 y:0];
     DLogI(DLCatInput, @"gamepad stop n=%lu", (unsigned long)_n);
+}
+
+/// 폴백을 끄는 순간 남은 스틱 값을 버린다. 안 버리면 핸들러가 막힌 뒤에도
+/// 틱이 그 값으로 커서를 계속 밀어 낸다 — 마우스를 가만히 둬도 흐른다.
+- (void)setCursorFallbackEnabled:(BOOL)enabled {
+    _cursorFallbackEnabled = enabled;
+    if (!enabled) [_router clearStick];
+    DLogI(DLCatInput, @"스틱 커서 폴백 = %d", (int)enabled);
 }
 
 @end

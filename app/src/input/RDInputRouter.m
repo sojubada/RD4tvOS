@@ -7,6 +7,10 @@
 // 조이스틱은 기울기를 속도로 바꾸므로 프레임마다 돌아야 한다.
 static const CGFloat kStickMaxPxPerSec = 1400.0;
 static const CGFloat kStickDeadzone    = 0.15;
+// 스틱이 이 시간 동안 새 값을 주지 않으면 손을 뗀 것으로 본다.
+// 시리 리모컨의 dpad 는 상대 모드에서 손을 떼도 (0,0) 을 돌려주지 않는다.
+// 그래서 마지막 값이 그대로 남아 커서가 한 방향으로 계속 흐른다.
+static const CFTimeInterval kStickIdleTimeout = 0.12;
 
 @implementation RDInputRouter {
     CGPoint      _cursor;          // 원격 픽셀 단위, 실수형으로 들고 있는다
@@ -14,6 +18,8 @@ static const CGFloat kStickDeadzone    = 0.15;
     CADisplayLink *_link;
     CGFloat      _stickX, _stickY;
     CFTimeInterval _lastTick;
+    CFTimeInterval _stickAt;
+    uint64_t       _stickIdleDrops;
     BOOL         _moveDirty;
 
     uint64_t _nMoveSent, _nButtonDown, _nButtonUp, _nWheel, _nKey;
@@ -76,12 +82,28 @@ static const CGFloat kStickDeadzone    = 0.15;
 - (void)applyStickX:(CGFloat)x y:(CGFloat)y {
     _stickX = (fabs(x) < kStickDeadzone) ? 0 : x;
     _stickY = (fabs(y) < kStickDeadzone) ? 0 : y;
+    _stickAt = CACurrentMediaTime();
+}
+
+/// 스틱 입력원을 끌 때·장치가 빠질 때 반드시 부른다.
+/// 값을 남겨 두면 입력이 끊긴 뒤에도 틱이 그 속도로 커서를 계속 밀어 낸다.
+- (void)clearStick {
+    if (_stickX == 0 && _stickY == 0) return;
+    DLogI(DLCatInput, @"stick 해제 — 남은 값 x=%.2f y=%.2f 버림", _stickX, _stickY);
+    _stickX = _stickY = 0;
 }
 
 - (void)_tick:(CADisplayLink *)link {
     CFTimeInterval now = link.timestamp;
     CFTimeInterval dt = now - _lastTick;
     _lastTick = now;
+
+    // 손을 뗀 뒤 남은 값으로 커서가 흐르는 것을 막는다.
+    if ((_stickX != 0 || _stickY != 0) &&
+        (now - _stickAt) > kStickIdleTimeout) {
+        _stickIdleDrops++;
+        [self clearStick];
+    }
 
     if ((_stickX != 0 || _stickY != 0) && dt > 0 && dt < 0.25) {
         // 스틱은 기울기의 제곱으로 속도를 준다 — 미세 조작과 빠른 이동을 겸한다.
@@ -160,8 +182,10 @@ static const CGFloat kStickDeadzone    = 0.15;
     if (!force && now - _lastStatsAt < 30.0) return;
     _lastStatsAt = now;
     DLogI(DLCatInput,
-          @"pointer send move=%llu down=%llu up=%llu wheel=%llu key=%llu clamp=%llu/%llu",
-          _nMoveSent, _nButtonDown, _nButtonUp, _nWheel, _nKey, _nClampX, _nClampY);
+          @"pointer send move=%llu down=%llu up=%llu wheel=%llu key=%llu "
+           "clamp=%llu/%llu stick=%.2f,%.2f idledrop=%llu",
+          _nMoveSent, _nButtonDown, _nButtonUp, _nWheel, _nKey, _nClampX, _nClampY,
+          _stickX, _stickY, _stickIdleDrops);
 }
 
 @end
